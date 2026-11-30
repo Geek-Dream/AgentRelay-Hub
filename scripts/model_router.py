@@ -7,6 +7,11 @@ from pathlib import Path
 import re
 from typing import Any, Mapping
 
+try:
+    from .json_write import atomic_write_json
+except ImportError:
+    from json_write import atomic_write_json
+
 @dataclass(frozen=True)
 class ModelChoice:
     provider: str
@@ -154,10 +159,7 @@ class ProviderRouteMemory:
     def _write(self, value: dict) -> None:
         if self.path is None:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(self.path)
+        atomic_write_json(self.path, value)
 
     def preferred(self, request: str) -> str | None:
         key = self.problem_key(request)

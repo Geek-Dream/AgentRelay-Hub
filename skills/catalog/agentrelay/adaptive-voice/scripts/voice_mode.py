@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -21,6 +22,17 @@ except ImportError:
         import config_manager
     except ImportError:
         config_manager = None
+
+try:
+    from . import profile_memory
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import profile_memory
+    except ImportError:
+        # Mode switching is the core feature and must keep working when only
+        # this file was copied; only the learn commands need the sibling.
+        profile_memory = None
 
 
 MODES = ("normal", "eli5", "expert", "adaptive")
@@ -46,7 +58,7 @@ ALIASES = {
     "我的风格": "adaptive",
 }
 SLASH_PATTERN = re.compile(
-    r"^/(?:adaptive-voice|voice)(?:\s+(show|clear|reset|learn|help|[a-zA-Z]+|[^\s]+))?\s*$",
+    r"^/(?:adaptive-voice|voice)(?:\s+(show|clear|reset|pending|learn|help|[a-zA-Z]+|[^\s]+))?\s*$",
     re.I,
 )
 INSTRUCTIONS = {
@@ -109,10 +121,23 @@ def _standalone_read(home: Path | None = None) -> str:
 
 def _standalone_write(mode: str, home: Path | None = None) -> dict[str, str]:
     path = _standalone_path(home)
+    # This Skill stays runnable on its own, so the atomic write lives here
+    # instead of importing the shared helper.
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps({"mode": mode}, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent),
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump({"mode": mode}, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
     return {"mode": _standalone_read(home)}
 
 
@@ -171,16 +196,266 @@ def status(home: Path | None = None) -> str:
     return "\n".join(lines)
 
 
-def instruction(mode: str) -> str:
+def profile_root(home: Path | None = None) -> Path:
+    """Return the profiles directory that belongs to *this* skill copy.
+
+    A standalone user clones the repo, copies it into a skills folder and runs
+    it with no AgentRelay present. Resolving through ``CODEX_HOME`` first would
+    read another install's profile — a privacy leak, and the skill's own
+    ``profiles/`` would be ignored. The skill directory therefore wins; the
+    host home is only a fallback for callers that pass one explicitly.
+    """
+    if home is not None:
+        expanded = Path(home).expanduser()
+        # ``home`` is either the skill root itself or a host home containing it.
+        if (expanded / "profiles").is_dir() or (expanded / "scripts").is_dir():
+            return expanded / "profiles"
+        return expanded / "skills" / "adaptive-voice" / "profiles"
+    skill_root = Path(__file__).resolve().parent.parent
+    if (skill_root / "profiles").is_dir():
+        return skill_root / "profiles"
+    codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    return codex_home.expanduser() / "skills" / "adaptive-voice" / "profiles"
+
+
+BLANK_PROFILE_MARKERS = ("当前没有记录用户画像", "空白模板")
+
+
+def _saved_profile_text(path: Path) -> str:
+    """Return only a real saved profile; blank templates count as no profile."""
+    try:
+        if path.is_symlink():
+            text = path.read_bytes().decode("utf-8")
+        else:
+            text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if any(marker in text for marker in BLANK_PROFILE_MARKERS):
+        return ""
+    # Require an actual field heading so a stray note is not read as a profile.
+    if not re.search(r"^##\s+\S", text, re.M):
+        return ""
+    return text.strip()
+
+
+def profile_text(home: Path | None = None, agent_id: str = "") -> str:
+    """Read the saved profile the Hook injects; empty when nothing is saved.
+
+    Order matches the Skill: an explicit per-Agent override wins, the default
+    profile fills in only when no override exists.
+    """
+    root = profile_root(home)
+    candidates = []
+    if agent_id:
+        candidates.append(root / "agents" / f"{agent_id}.md")
+    candidates.append(root / "default.md")
+    for path in candidates:
+        text = _saved_profile_text(path)
+        if text:
+            return text
+    return ""
+
+
+def instruction(
+    mode: str, home: Path | None = None, agent_id: str = "",
+) -> str:
     """Compact text injected into the next model turn; normal adds no noise."""
     normalized = normalize_mode(mode)
     if normalized == "normal":
         return ""
+    profile = profile_text(home, agent_id) if normalized == "adaptive" else ""
+    if profile:
+        return (
+            f"[Adaptive Voice · {normalized}]\n"
+            "以下是用户明确同意保存的表达画像，按它表达，不据此推断能力或性格：\n"
+            f"{profile}\n"
+            "只改变表达，不改变事实、结论、技术判断或安全审批；用户本条消息的明确要求优先。"
+        )
     return (
         f"[Adaptive Voice · {normalized}]\n"
         f"当前输出风格是{LABELS[normalized]}：{INSTRUCTIONS[normalized]}\n"
         "只改变表达，不改变事实、结论、技术判断或安全审批；用户本条消息的明确要求优先。"
     )
+
+
+# ---------------------------------------------------------------------------
+# Profile evolution: agents record signals, the user decides what is saved.
+# ---------------------------------------------------------------------------
+LEARN_HINT = (
+    "[Adaptive Voice · 画像进化]\n"
+    "每轮对话判断一次：本轮是否出现值得长期记住的信号（重复要求、用词语气、"
+    "对你的纠正、任务类型偏好、用户主动给出的身份信息）。\n"
+    "- 有信号就记候选，不要直接改画像："
+    "`voice_mode.py learn note --field 字段 --proposed \"提炼后的一句话\" --evidence \"用户原话\"`\n"
+    "- 同一信号重复出现会累积次数；达到阈值后才向用户提议采纳。\n"
+    "- 只有用户明确同意后，才执行 `voice_mode.py learn accept <id>` 写入画像。\n"
+    "- 不记录密码、密钥、token，不从年龄性别职业推断能力或性格。"
+)
+
+PROFILE_HEADER = "# 用户明确同意保存的表达画像"
+PROFILE_INTRO = "本画像不用于推断能力、性格或敏感属性；只使用下面明确填写的内容。"
+
+
+def learn_hint() -> str:
+    """Per-turn judging instruction; empty unless adaptive mode is on."""
+    return LEARN_HINT if current_mode() == "adaptive" else ""
+
+
+def target_profile_path(home: Path | None = None, agent_id: str = "") -> Path:
+    root = profile_root(home)
+    if agent_id:
+        return root / "agents" / f"{agent_id}.md"
+    return root / "default.md"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent),
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _fresh_profile_text() -> str:
+    return f"{PROFILE_HEADER}\n\n{PROFILE_INTRO}\n"
+
+
+def upsert_profile_field(text: str, field: str, value: str) -> str:
+    """Write one field into a profile without disturbing the rest.
+
+    Supports both shapes in use: ``## 字段`` sections and ``- key: value``
+    lines. A blank template is replaced by a real profile header first, since
+    the template markers would otherwise keep the saved profile unreadable.
+    """
+    body = str(text or "")
+    if not body.strip() or any(marker in body for marker in BLANK_PROFILE_MARKERS):
+        body = _fresh_profile_text()
+    lines = body.splitlines()
+    heading = re.compile(r"^##\s+(.+?)\s*$")
+    heads: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        match = heading.match(line)
+        if match:
+            heads.append((index, match.group(1).strip()))
+
+    for index, name in heads:
+        if name != field:
+            continue
+        end = len(lines)
+        for later, _ in heads:
+            if later > index:
+                end = later
+                break
+        merged = lines[:index] + [lines[index], value, ""] + lines[end:]
+        return "\n".join(merged).rstrip() + "\n"
+
+    bullet = re.compile(r"^-\s*([\w-]+)\s*:\s*(.*)$")
+    for index, line in enumerate(lines):
+        match = bullet.match(line)
+        if match and match.group(1) == field:
+            lines[index] = f"- {field}: {value}"
+            return "\n".join(lines).rstrip() + "\n"
+
+    return f"{body.rstrip()}\n\n## {field}\n{value}\n"
+
+
+def _require_profile_memory():
+    if profile_memory is None:
+        raise ValueError(
+            "画像进化需要 profile_memory.py；请把整个 skill 目录一起复制，"
+            "不要只复制 voice_mode.py"
+        )
+    return profile_memory
+
+
+def note_candidate(
+    field: str, proposed: str, evidence: str, *,
+    source: str = "correction", confidence: float = 0.6,
+    reason: str = "", home: Path | None = None,
+) -> dict[str, Any]:
+    return _require_profile_memory().note(
+        profile_root(home), field=field, proposed=proposed, evidence=evidence,
+        source=source, confidence=confidence, reason=reason,
+    )
+
+
+def pending_candidates(
+    home: Path | None = None,
+    *,
+    min_occurrences: int | None = None,
+    min_confidence: float | None = None,
+) -> list[dict[str, Any]]:
+    memory = _require_profile_memory()
+    return memory.pending(
+        profile_root(home),
+        min_occurrences=(memory.DEFAULT_MIN_OCCURRENCES
+                         if min_occurrences is None else min_occurrences),
+        min_confidence=(memory.DEFAULT_MIN_CONFIDENCE
+                        if min_confidence is None else min_confidence),
+    )
+
+
+def accept_candidate(
+    candidate_id: str, home: Path | None = None, agent_id: str = "",
+    *, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Write one accepted candidate into the profile, then mark it accepted."""
+    memory = _require_profile_memory()
+    root = profile_root(home)
+    record = memory.find(root, candidate_id)
+    if record is None or record.get("_damaged"):
+        raise memory.CandidateError(f"找不到候选：{candidate_id}")
+    if record.get("status") != "pending":
+        raise memory.CandidateError(f"该候选已处理过（{record.get('status')}）")
+
+    path = target_profile_path(home, agent_id)
+    try:
+        existing = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = ""
+    updated = upsert_profile_field(existing, str(record["field"]), str(record["proposed"]))
+    if dry_run:
+        return {"written": False, "path": str(path), "preview": updated, "candidate": record}
+    _atomic_write_text(path, updated)
+    decided = memory.accept(root, candidate_id)
+    return {"written": True, "path": str(path), "candidate": decided}
+
+
+def reject_candidate(
+    candidate_id: str, home: Path | None = None, reason: str = "",
+) -> dict[str, Any]:
+    return _require_profile_memory().reject(profile_root(home), candidate_id, reason)
+
+
+def format_pending(records: list[dict[str, Any]]) -> str:
+    if not records:
+        return "目前没有达到采纳阈值的画像候选。"
+    lines = ["待确认的画像候选（重复越多、置信越高越靠前）："]
+    for record in records:
+        lines.append("")
+        lines.append(
+            f"- {record.get('id')} · {record.get('field')} · "
+            f"出现 {record.get('occurrences')} 次 · 置信 {record.get('confidence')}"
+        )
+        lines.append(f"  建议：{record.get('proposed')}")
+        evidence = record.get("evidence") or []
+        if evidence:
+            lines.append("  依据：")
+            lines.extend(f"  - 「{item}」" for item in evidence)
+        lines.append(f"  采纳：voice_mode.py learn accept {record.get('id')}")
+        lines.append(f"  拒绝：voice_mode.py learn reject {record.get('id')}")
+    lines.append("")
+    lines.append("采纳会把该字段写进画像文件；拒绝只归档，不改画像。")
+    return "\n".join(lines)
 
 
 def parse_command(prompt: object) -> dict[str, str] | None:
@@ -193,6 +468,8 @@ def parse_command(prompt: object) -> dict[str, str] | None:
             return {"action": "show", "mode": ""}
         if argument in {"clear", "reset"}:
             return {"action": "clear", "mode": DEFAULT_MODE}
+        if argument == "pending":
+            return {"action": "pending", "mode": ""}
         if argument == "learn":
             return {"action": "learn", "mode": ""}
         mode = ALIASES.get(argument)
@@ -245,26 +522,176 @@ def apply_command(request: Mapping[str, str], home: Path | None = None) -> dict[
     if action == "learn":
         return {
             "persisted": False, "mode": current_mode(home),
-            "message": "[Adaptive Voice] 保存画像需要你明确提供内容并同意写入位置；模式切换不会自动保存个人信息。",
+            "message": (
+                "[Adaptive Voice] 画像进化按信号累积，不会因为切换模式就保存个人信息。\n"
+                f"{LEARN_HINT}"
+            ),
+        }
+    if action == "pending":
+        return {
+            "persisted": False, "mode": current_mode(home),
+            "message": format_pending(pending_candidates(home)),
         }
     return {"persisted": False, "mode": current_mode(home), "message": status(home)}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Adaptive Voice 输出风格切换")
-    parser.add_argument("action", choices=("show", "set", "clear", "learn"))
-    parser.add_argument("mode", nargs="?", choices=MODES)
+    parser.add_argument(
+        "action", choices=("show", "set", "clear", "learn", "pending"),
+        help="show/set/clear 管理模式；learn 管理画像候选；pending 列出待确认候选",
+    )
+    # Positional arguments after the action are interpreted per action, so
+    # ``set eli5`` and ``learn accept <id>`` cannot steal each other's words.
+    parser.add_argument("rest", nargs="*", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--field", default="", help="learn note：画像字段名")
+    parser.add_argument("--proposed", default="", help="learn note：提炼后的候选内容")
+    parser.add_argument("--evidence", default="", help="learn note：用户原话证据")
+    parser.add_argument("--source", default="correction",
+                        choices=profile_memory.SOURCE_KINDS if profile_memory else None,
+                        help="learn note：信号类型")
+    parser.add_argument("--confidence", type=float, default=0.6, help="learn note：置信度 0-1")
+    parser.add_argument("--reason", default="", help="learn note/reject：原因说明")
+    parser.add_argument("--agent-id", default="", help="画像写入哪个 Agent 专属文件")
+    parser.add_argument("--home", default="", help="画像根目录（默认本 skill；测试或另一份安装时指定）")
+    parser.add_argument("--min-occurrences", type=int, default=None,
+                        help="pending：最少出现次数")
+    parser.add_argument("--min-confidence", type=float, default=None,
+                        help="pending：最低置信度")
+    parser.add_argument("--dry-run", action="store_true", help="learn accept：只预览不写入")
     args = parser.parse_args(argv)
-    if args.action == "set" and not args.mode:
-        parser.error("set 需要指定模式")
-    request = {"action": args.action, "mode": args.mode or ""}
+    rest = list(args.rest or [])
+    if args.action == "set":
+        if not rest:
+            parser.error("set 需要指定模式")
+        if len(rest) > 1 or rest[0] not in MODES:
+            parser.error(f"模式必须是：{', '.join(MODES)}")
+        mode = rest[0]
+    elif args.action in {"show", "clear", "pending"} and rest:
+        parser.error(f"{args.action} 不接受额外参数")
+    else:
+        mode = ""
+    if args.action == "learn":
+        return _run_learn(args, parser, rest)
+    if args.action == "pending":
+        records = pending_candidates(
+            min_occurrences=args.min_occurrences,
+            min_confidence=args.min_confidence,
+        )
+        result = {
+            "persisted": False, "candidates": records,
+            "message": format_pending(records),
+        }
+        return _print_result(result, args.json)
+    request = {"action": args.action, "mode": mode}
     result = apply_command(request)
-    if args.json:
+    return _print_result(result, args.json)
+
+
+def _print_result(result: Mapping[str, Any], as_json: bool) -> int:
+    if as_json:
         print(json.dumps(result, ensure_ascii=False))
     else:
         print(result["message"])
     return 0
+
+
+LEARN_ACTIONS = ("note", "pending", "accept", "reject", "show", "clear")
+
+
+class CandidateError(ValueError):
+    """Kept here as well so the CLI can report learn failures without the sibling."""
+
+
+def _run_learn(
+    args: argparse.Namespace, parser: argparse.ArgumentParser, rest: list[str],
+) -> int:
+    sub = (rest[0] if rest else "").strip()
+    if sub not in LEARN_ACTIONS:
+        parser.error(f"learn 需要子命令：{', '.join(LEARN_ACTIONS)}")
+    candidate_id = rest[1] if len(rest) > 1 else ""
+    if len(rest) > 2:
+        parser.error("learn 子命令最多接受一个候选 id")
+    if profile_memory is None:
+        message = ("[Adaptive Voice] 画像进化不可用：缺少 profile_memory.py。"
+                   "请复制整个 skill 目录，不要只复制 voice_mode.py。")
+        _print_result({"persisted": False, "error": message, "message": message}, args.json)
+        return 2
+    # Every learn command takes the same optional home, mirroring the library
+    # API, so a caller can point at a different skill copy or a test sandbox.
+    home = Path(args.home).expanduser() if args.home else None
+    try:
+        if sub == "note":
+            if not (args.field and args.proposed and args.evidence):
+                parser.error("learn note 需要 --field、--proposed 和 --evidence（用户原话证据）")
+            record = note_candidate(
+                args.field, args.proposed, args.evidence,
+                source=args.source, confidence=args.confidence, reason=args.reason,
+                home=home,
+            )
+            result = {
+                "persisted": False, "candidate": record,
+                "message": (
+                    f"[Adaptive Voice] 已记录候选 {record['id']}（{record['field']}，"
+                    f"出现 {record['occurrences']} 次）。画像尚未修改；"
+                    f"达到阈值后请用户确认，再执行 learn accept {record['id']}。"
+                ),
+            }
+        elif sub == "pending":
+            records = pending_candidates(
+                home, min_occurrences=args.min_occurrences,
+                min_confidence=args.min_confidence,
+            )
+            result = {"persisted": False, "candidates": records, "message": format_pending(records)}
+        elif sub == "accept":
+            if not candidate_id:
+                parser.error("learn accept 需要候选 id")
+            outcome = accept_candidate(
+                candidate_id, home=home, agent_id=args.agent_id, dry_run=args.dry_run,
+            )
+            if outcome["written"]:
+                message = (
+                    f"[Adaptive Voice] 候选 {candidate_id} 已写入画像：{outcome['path']}\n"
+                    f"{outcome['candidate']['field']}：{outcome['candidate']['proposed']}"
+                )
+            else:
+                message = (
+                    f"[Adaptive Voice] 预览（未写入）：{outcome['path']}\n{outcome['preview']}"
+                )
+            result = {
+                "persisted": bool(outcome["written"]), "path": outcome["path"],
+                "message": message,
+            }
+            if not outcome["written"]:
+                result["preview"] = outcome["preview"]
+        elif sub == "reject":
+            if not candidate_id:
+                parser.error("learn reject 需要候选 id")
+            record = reject_candidate(candidate_id, home=home, reason=args.reason)
+            result = {
+                "persisted": False, "candidate": record,
+                "message": f"[Adaptive Voice] 候选 {candidate_id} 已拒绝，画像未修改。",
+            }
+        elif sub == "show":
+            shown = profile_text(home, agent_id=args.agent_id)
+            result = {
+                "persisted": False, "profile": shown,
+                "message": shown or "当前没有已保存的画像。",
+            }
+        else:  # clear
+            if not candidate_id:
+                parser.error("learn clear 需要候选 id")
+            record = _require_profile_memory().clear(profile_root(home), candidate_id)
+            result = {
+                "persisted": False, "candidate": record,
+                "message": f"[Adaptive Voice] 候选 {candidate_id} 已清除（已归档），画像未修改。",
+            }
+    except (CandidateError, ValueError) as exc:
+        _print_result({"persisted": False, "error": str(exc),
+                       "message": f"[Adaptive Voice] {exc}"}, args.json)
+        return 2
+    return _print_result(result, args.json)
 
 
 if __name__ == "__main__":

@@ -260,6 +260,7 @@ class InstallerCompatibilityTests(unittest.TestCase):
                     "UserPromptSubmit": [
                         {"hooks": [{"type": "command", "command": stale}]},
                         {"hooks": [{"type": "command", "command": stable}]},
+                        {"hooks": [{"type": "command", "command": "orca-agent-hook"}]},
                     ]
                 }
             }), encoding="utf-8")
@@ -283,6 +284,13 @@ class InstallerCompatibilityTests(unittest.TestCase):
                 self.assertEqual(len(commands), 1, event)
                 self.assertIn("agent_relay_hook.py", commands[0])
                 self.assertNotIn("agentrelay_hook_shim", commands[0])
+
+            prompt_commands = [
+                hook["command"]
+                for entry in config["hooks"]["UserPromptSubmit"]
+                for hook in entry["hooks"]
+            ]
+            self.assertIn("orca-agent-hook", prompt_commands)
 
 
 if __name__ == "__main__":

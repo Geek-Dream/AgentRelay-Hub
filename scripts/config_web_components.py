@@ -245,6 +245,6 @@ def inject(page: str, replace_once: Any) -> str:
     page = replace_once(
         page,
         "initTheme();render();",
-        JAVASCRIPT + "\ninitTheme();render();arselEnhanceAll();new MutationObserver(()=>arselEnhanceAll()).observe(document.body,{childList:true,subtree:true});",
+        JAVASCRIPT + '\ninitTheme();render();arselEnhanceAll();new MutationObserver(records=>{if(records.some(record=>record.type==="childList"))arselEnhanceAll();records.filter(record=>record.type==="attributes"&&record.target.tagName==="SELECT").forEach(record=>arselRender(record.target))}).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:["disabled"]});',
     )
     return page

@@ -9,6 +9,11 @@ import shlex
 from pathlib import Path
 from typing import Any
 
+try:
+    from .json_write import atomic_write_json
+except ImportError:
+    from json_write import atomic_write_json
+
 PROCESS_STOP_REASON = "权限或系统级操作"
 
 
@@ -35,14 +40,7 @@ def _entry_allows(entry: dict[str, Any], capability: str) -> bool:
 
 
 def _save_permissions(codex_home: Path, data: dict[str, Any]) -> None:
-    path = permission_path(codex_home)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
+    atomic_write_json(permission_path(codex_home), data)
 
 
 def _upsert(

@@ -84,6 +84,55 @@ class ModelFetchTests(unittest.TestCase):
         page = build_config_page(sample_config())
         self.assertIn("获取模型", page)
         self.assertIn("/api/models", page)
+        self.assertIn('id="f-fetch-models"', page)
+        self.assertIn('id="f-test-api"', page)
+        self.assertIn("withBusy(button", page)
+        self.assertIn("attributes:true", page)
+        self.assertIn('attributeFilter:["disabled"]', page)
+
+
+class GuidedInstallTests(unittest.TestCase):
+    def test_wizard_has_seven_functional_steps_and_reuses_existing_apis(self):
+        page = build_config_page(sample_config())
+        self.assertIn('id="wizard"', page)
+        self.assertEqual(page.count('wizard-step"><h2>') + page.count('wizard-step active"><h2>'), 7)
+        for text in ("Hook 接入", "Skill 安装", "模型配置", "Fusion 辅助 Agent", "Commander", "会话协作", "输出风格"):
+            self.assertIn(text, page)
+        self.assertIn("applyWizardInstall", page)
+        self.assertIn("wizardSkillChoices", page)
+        self.assertIn("wizardImportModels", page)
+        self.assertIn("wizardProfileConsent", page)
+        self.assertIn("review_notifications", page)
+
+    def test_wizard_navigation_has_accessible_step_labels(self):
+        page = build_config_page(sample_config())
+        self.assertIn('aria-label="安装步骤"', page)
+        self.assertIn('aria-label="第 1 步：Hook 接入"', page)
+        self.assertIn("button.setAttribute('aria-current'", page)
+        self.assertIn("button.classList.add('active')", page)
+        navigation = page.split('<nav class="nav"', 1)[1].split('</nav>', 1)[0]
+        self.assertNotIn('class="active" data-tab="overview"', navigation)
+        self.assertIn('.nav [data-tab="${button.dataset.tab}"]', page)
+
+    def test_wizard_switches_use_sliders_and_have_spacing(self):
+        page = build_config_page(sample_config())
+        for control in (
+            "wizard-force-skills",
+            "wizard-fusion-enabled",
+            "wizard-commander-enabled",
+            "review_notifications",
+            "wizardProfileConsent",
+        ):
+            self.assertNotIn(f'<input id="{control}" type="checkbox"></label>', page)
+            self.assertIn(f'id="{control}" type="checkbox"', page)
+        self.assertIn('.wizard-step.active{display:grid;gap:18px', page)
+        self.assertIn(".wizard-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}", page)
+
+    def test_wizard_probe_button_opens_an_existing_view(self):
+        page = build_config_page(sample_config())
+        self.assertNotIn('data-tab="probe"', page)
+        self.assertIn("function showMessageProbe()", page)
+        self.assertIn("if(!view)return;", page)
 
 
 class CollaborationTabTests(unittest.TestCase):

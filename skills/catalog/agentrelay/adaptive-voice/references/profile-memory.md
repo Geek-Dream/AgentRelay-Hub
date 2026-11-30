@@ -49,3 +49,31 @@
 - 无画像：正常输出，并可询问一次是否建立；不要反复追问。
 
 画像只负责表达，不替代项目事实、代码历史或宿主 Agent 的长期记忆。
+
+## 进化：候选池与采纳
+
+画像不会因为"用户说过一句话"就自动改变。观察到的信号先进入候选池，用户在明确看到内容后采纳，才写进画像。
+
+| 文件 | 内容 | 谁会写 |
+|---|---|---|
+| `profiles/.candidates.jsonl` | 待定候选（含拒绝的，状态标注） | `learn note` |
+| `profiles/.candidates-archive.jsonl` | 已采纳/拒绝/清除的候选，只追加 | `learn accept/reject/clear` |
+| `profiles/default.md` 等画像文件 | 用户同意过的字段 | 只有 `learn accept` |
+
+### 信号类型
+
+`correction`（用户纠正你）、`repetition`（重复提同一要求）、`wording`（用户自己的用词习惯）、`task_type`（不同任务类型偏好）、`preference`（明确说喜欢/不喜欢）、`habit`（作息、节奏、追问方式）、`identity`（姓名、头像、截图里的信息，只在用户同意时记）。
+
+### 阈值与去重
+
+- `--evidence` 必填：没有用户原话，就不是信号，是猜测。
+- 同一 `field` + `proposed` 再次出现：次数 +1，置信度上调，证据追加（最多保留 8 条）。
+- 默认 `occurrences >= 3` 且 `confidence >= 0.6` 才出现在 `learn pending`；阈值可用参数调整，不要为了"尽快生效"擅自调低。
+- 已决策的候选不能再决策一次（`CandidateError`）。
+
+### 写入规则
+
+- 写入路径与手动保存一致：`profiles/agents/<agent-id>.md` 优先，否则 `profiles/default.md`。
+- 只替换本次采纳的那一个字段，其他字段原样保留（`## 字段` 与 `- key: value` 两种格式都支持）。
+- 空白模板在第一次采纳时就地换成正式画像头，避免"写了但读不到"。
+- `learn accept --dry-run` 只打印将要写入的内容，不改文件、不改候选状态。

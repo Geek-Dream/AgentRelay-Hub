@@ -1,1 +1,6 @@
 skills/catalog/** -text
+
+# Windows batch files must keep CRLF or cmd.exe misparses them.
+*.bat text eol=crlf
+*.command text eol=lf
+*.sh text eol=lf

@@ -498,6 +498,10 @@ def save_config(value: Mapping[str, Any], home: Path | None = None) -> Path:
             notifications.get("enabled", False)
             if isinstance(notifications, Mapping) else notifications is True
         ),
+        "review_enabled": bool(
+            notifications.get("review_enabled", False)
+            if isinstance(notifications, Mapping) else False
+        ),
     }
     try:
         from .voice_mode import normalize_config as normalize_voice_config

@@ -89,17 +89,18 @@ def _check_page(page, output: Path, target_selector: str = "", expected: dict[st
             if message.type == "error" else None)
     page.on("requestfailed", lambda request: browser_error(f"requestfailed: {request.url}"))
     page.wait_for_selector("body", state="visible")
-    is_config = bool(page.locator("#overview.view.active").count())
+    # The page may open on either the guided wizard or the overview panel, so
+    # the config shell is detected by its navigation instead of one view.
+    is_config = bool(page.locator('.nav [data-tab="overview"]').count())
     if is_config:
-        page.wait_for_selector("#overview.view.active")
         for tab in ("commander", "web", "local", "api", "security", "voice", "overview"):
-            page.locator(f'[data-tab="{tab}"]').click()
+            page.locator(f'.nav [data-tab="{tab}"]').first.click()
             page.wait_for_selector(f"#{tab}.view.active")
         page.locator('[data-theme-choice="light"]').click()
         page.wait_for_function("document.documentElement.dataset.theme === 'light'")
         page.locator('[data-theme-choice="dark"]').click()
         page.wait_for_function("document.documentElement.dataset.theme === 'dark'")
-        page.locator('[data-tab="overview"]').click()
+        page.locator('.nav [data-tab="overview"]').first.click()
     if not (page.locator("body").inner_text() or "").strip():
         layout_errors.append("page body is empty")
         errors.append("page body is empty")
@@ -129,7 +130,7 @@ def _check_page(page, output: Path, target_selector: str = "", expected: dict[st
             page_verification.wait_for_visual_settle(page)
             page.screenshot(path=str(form), full_page=True)
             screenshots.append(str(form))
-            page.locator('[data-tab="overview"]').click()
+            page.locator('.nav [data-tab="overview"]').first.click()
         if screenshots_enabled:
             target = output / f"config-{name}.png"
             page_verification.wait_for_visual_settle(page)

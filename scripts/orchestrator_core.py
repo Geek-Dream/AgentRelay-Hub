@@ -16,6 +16,12 @@ import time
 import json
 import os
 import shlex
+from functools import wraps
+
+try:
+    from .json_write import atomic_write_json
+except ImportError:
+    from json_write import atomic_write_json
 
 try:
     from .orchestrator_store import (
@@ -35,6 +41,39 @@ try:
     from .task_scheduler import TaskAnalyzer, TaskScheduler, TaskDecisionEngine
 except ImportError:
     from task_scheduler import TaskAnalyzer, TaskScheduler, TaskDecisionEngine
+try:
+    from .config_manager import load_config
+    from . import desktop_notify
+except ImportError:
+    from config_manager import load_config
+    import desktop_notify
+
+
+def _review_notifications_enabled(config) -> bool:
+    if not isinstance(config, dict):
+        return False
+    notifications = config.get("notifications")
+    return isinstance(notifications, dict) and notifications.get("review_enabled") is True
+
+
+def _main_review_notifications(run):
+    @wraps(run)
+    def wrapped(self, task_id: str, *args, **kwargs):
+        if run.__name__ == "run_commander_auto" and not kwargs.get("native", True):
+            return run(self, task_id, *args, **kwargs)
+        enabled = _review_notifications_enabled(load_config())
+        if enabled:
+            self._notify_review(task_id, "started")
+        try:
+            result = run(self, task_id, *args, **kwargs)
+        except Exception as exc:
+            if enabled:
+                self._notify_review(task_id, "failed", error=str(exc))
+            raise
+        if enabled:
+            self._finish_main_review(task_id, result)
+        return result
+    return wrapped
 
 
 class TaskType(str, Enum):
@@ -163,11 +202,7 @@ class ConfirmationStore:
     def _persist(self, card: ConfirmationCard) -> None:
         if not self.directory:
             return
-        self.directory.mkdir(parents=True, exist_ok=True)
-        path = self._path(card.task_id)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(card), ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        atomic_write_json(self._path(card.task_id), asdict(card))
 
     def _load(self) -> None:
         for path in self.directory.glob("*.json"):
@@ -372,7 +407,7 @@ class TaskContext:
         path = Path(directory); path.mkdir(parents=True, exist_ok=True)
         target = path / task_filename(self.task_id)
         data = asdict(self); data["status"] = self.status.value
-        tmp = target.with_suffix(".tmp"); tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8"); tmp.replace(target)
+        atomic_write_json(target, data)
         return target
 
     @classmethod
@@ -489,15 +524,19 @@ class FallbackExecutor:
         if count >= self.max_calls:
             return AgentResult(task_id, "failed", failure_reason="MAX_CALLS_EXCEEDED", provider="codex-self")
         self.calls[task_id] = count + 1
+        degraded = ""
         if self.primary:
             try:
                 result = self.primary(task_id, prompt)
                 if result.status == "success":
                     return result
-            except Exception:
-                pass
+            except Exception as exc:
+                # Silently returning a researcher result would hide a broken
+                # executor, so the fallback carries why it was needed.
+                degraded = f"主执行器异常，已降级：{type(exc).__name__}: {exc}"
         fallback = SelfResearcher().execute(task_id, prompt)
-        return AgentResult(fallback.task_id, fallback.status, fallback.summary, provider=fallback.provider, fallback_used=True)
+        risks = (degraded,) if degraded else ()
+        return AgentResult(fallback.task_id, fallback.status, fallback.summary, risks=risks, provider=fallback.provider, fallback_used=True)
 
 
 class SelfReviewer:
@@ -985,6 +1024,24 @@ class Orchestrator:
         manifest = fusion_mode.finalize_fusion_takeover(task_id, reason=reason)
         return fusion_mode.takeover_receipt(manifest)
 
+    def _notify_review(self, task_id: str, event: str, *, error: str = "") -> None:
+        messages = {
+            "started": f"主审查已开始：{task_id}",
+            "completed": f"主审查已完成：{task_id}",
+            "needs_review": f"主审查已结束，结果需处理：{task_id}",
+            "failed": f"主审查失败：{task_id}；{error}",
+        }
+        desktop_notify.notify("AgentRelay Commander", messages[event], enabled=True)
+
+    def _finish_main_review(self, task_id: str, result: dict | None = None) -> None:
+        status = str((result or {}).get("status") or
+                     (result or {}).get("merged", {}).get("summary", {}).get("status", "completed"))
+        if status not in {"failed", "needs_review"}:
+            status = str((result or {}).get("merged", {}).get("summary", {}).get("status", status))
+        event = "needs_review" if status in {"failed", "needs_review"} else "completed"
+        self._notify_review(task_id, event)
+
+    @_main_review_notifications
     def run_commander_auto(self, task_id: str, request: str, workspace: str | Path, *,
                            modules: Iterable[str] = (), roles: Iterable[str] | None = None,
                            max_agents: int = 5, timeout: float = 600, codex: str = "codex",
@@ -1207,6 +1264,7 @@ class Orchestrator:
                     "roles": [asdict(item) for item in role_plan], "agents": agents, "merged": merged,
                     "takeover": takeover, "runtime_root": str(runtime_path)}
 
+    @_main_review_notifications
     def merge_commander_results(self, task_id: str, workspace: str | Path,
                                 runtime_root: str | Path, *, confirmed: bool = False) -> dict:
         """Review and merge a persisted Commander plan into the main workspace."""
@@ -1243,6 +1301,7 @@ class Orchestrator:
         return {"task_id": task_id, "status": status, "merge": result, "summary": summary,
                 "confirmation": self.confirmations.cards[merge_id]}
 
+    @_main_review_notifications
     def run_commander_processes(self, task_id: str, request: str, root: str | Path,
                                 command_factory, *, roles=("frontend", "backend", "git-devops"),
                                 max_agents: int = 5, timeout: float = 120,

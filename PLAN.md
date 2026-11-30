@@ -1,3 +1,165 @@
+# PLAN — P1 发布阻断与静默失败（2026-11-27）
+
+> 承接 ISSUES.md 的 P1 清单。目标：让干净检出能装、能跑、页面门禁不假通过；把两处「故障被吞掉」改成如实上报。不改宿主真实配置文件，不提交、不推送。
+
+## 范围与边界
+
+- 只碰仓库内代码与其测试；`~/.claude/settings.json` 与 `~/.codex/hooks.json` 仅做只读核对与干跑，不落盘。
+- 70 处 `except: pass` 中只改有实际后果的 2 处；其余按「尽力而为型」保留并记录理由，不做大范围重构。
+- 页面检测改用导航标记，不改页面本身的默认视图与交互。
+
+## 分阶段执行与验证
+
+1. [x] `scripts/config_server.py` 加入 `install.py:SCRIPT_FILES`。
+   - 验证：`test_shared_config_server_is_part_of_the_install_manifest`；临时 home 全新安装 exit 0 且四个脚本到位。
+2. [x] `/api/environment` 的钩子自检失败改为上报。
+   - 验证：`test_environment_check_reports_a_broken_probe_instead_of_omitting_it` 先 RED（临时回退后失败）后 GREEN。
+3. [x] `orchestrator_core.FallbackExecutor` 降级不再静默。
+   - 验证：新增「主执行器抛异常」用例断言 `risks` 含原因；「仅返回失败、不抛异常」用例断言 `risks` 为空。
+4. [x] `verify_page.py` 配置页识别与标签点击收窄。
+   - 验证：`tests/test_page_verification.py` 37 passed，全量不再有该项红。
+5. [x] 安装器默认入口的 `ImportError` 提示；`.gitignore` / `.gitattributes` 与 `run/` 入库。
+   - 验证：`install.py --help` exit 0；`test_launchers_are_not_hidden_by_a_global_ignore_rule`。
+6. [x] 收尾：全量 870 passed / 3 skipped / 119 subtests，exit 0；`compileall` 与 `git diff --check` 均 exit 0。
+
+## 本次未做
+
+- 宿主 Hook 重复注册未落盘（含 Codex 那条错误的 `--target claude` shim），需用户授权后执行。
+- 其余 68 处 `except: pass` 未动。
+- `broken audit state` 归零需重启宿主会话后复测，本轮未验证。
+- 未提交、未推送。
+
+---
+
+# PLAN — 画像注入、软链兼容与串联删除提示（2026-11-27）
+
+> 用户反馈两件事：Hook 只提示「去读画像」但从不真的读文件，导致每轮输出偏离已保存的画像；以及连续两次撞上「危险命令与其他命令串联」的拦截，没有可执行的下一步。用户已选三项方案：只改 Hook 自动注入、保留软链并改安装器兼容、串联删除只补替代命令不放松门禁。不改 Web 保存逻辑，不改多目标写入，不提交不推送。
+
+## 范围、边界与回滚
+
+- 画像注入点在 Hook 侧，Web API 公共响应仍不返回画像正文；不写日志、不新增明文存储。
+- 已保存画像优先于空白模板：`profiles/agents/<agent-id>.md` → `profiles/default.md`，空/模板文件视为无画像。
+- 文件读取失败（缺失、权限、编码异常）静默降级为现有提示文本，不得让 Hook 报错或阻塞宿主。
+- 安装器只跳过 `profiles/` 下的符号链接，其余软链仍然拒绝；不跟随不穿透，不把软链改写成真实文件。
+- 串联删除仍然整链拒绝；新增的只是 `safe_delete_command` 生成的受控命令，门禁强度不变。
+- 回滚：Git 恢复本轮三个文件与对应测试；不改用户真实配置、不动 `~/.claude` 与 `~/.codex` 已装副本。
+
+## 分阶段执行与验证
+
+1. [x] `scripts/voice_mode.py` 增加画像读取并接入注入。
+   - 实现：`profile_text(home, agent_id)` 读专属 → 默认，跳过空与模板；`instruction(mode, home=..., agent_id=...)` 在 adaptive 下拼接画像正文。
+   - 验证：新增用例断言有画像时正文进入 context、无画像时退回提示、模板文件不误判为画像。
+2. [x] `hooks/agent_relay_tracker.py:voice_context` 传入 home 与宿主 id。
+   - 实现：`CODEX_DIR` 与 `AGENTRELAY_TARGET` 一并传入；旧版只接受单参数的副本通过 `TypeError` 回退，不会静默失效。
+   - 验证：真实 Hook 子进程用例断言 `default.md` 正文出现在 output；画像缺失时 output 不含正文且不报错。
+3. [x] `scripts/agent_targets.py` 兼容 profiles 软链。
+   - 实现：`_regular_tree_files` 增加 `tolerate_symlinks`，`install_skill_tree_to` 增加 `preserve_paths`，被保留前缀下已有内容一律不覆盖、不跟随。
+   - 验证：软链存在时可安装成功且软链仍是软链、目标内容未变；profiles 之外的软链仍抛 `TargetError`。
+4. [x] 串联删除拦截补充可执行下一步。
+   - 实现：新增 `_chained_delete_hints()`，逐段尝试 `safe_delete_command`；能生成则列出受控命令，不能则说明当前档位为何不可用并明确「不要合并成一条命令」。
+   - 验证：新增两条用例（strict 有命令 / standard 说明原因），原有两条整链用例断言不变；提示阶段不真的删除目标。
+5. [x] 收尾验证与同步。
+   - 结果：聚焦 90 passed；Hook 套件 92 passed / 24 subtests；全量 856 passed, 3 skipped, 1 failed（失败为既有页面回归）；`compileall` 与 `git diff --check` 均 exit 0。
+   - 同步：`hooks/agent_relay_tracker.py` 与 `scripts/voice_mode.py` 已写入 Claude、Pi、Codex 三处并逐一比对哈希；备份后缀 `.before-profile-inject.20261127-152124`。
+   - 真实链路冒烟：Claude 与 Pi 的 shim 输出均含画像正文（「测试用户」「精简清晰」），`~/.claude` 的 `profiles/default.md` 软链通过安装预检（16 个文件，软链未入计划）。
+
+## 本次未做
+
+- 多目标画像写入仍按上一轮选择不做；Web 改画像只影响 codex，靠 Claude 那份软链生效，Pi 仍是空白模板。
+- 全量中那 1 个页面用例失败属上一轮 Web 向导引入，本 PLAN 未修。
+- 未改 OpenCode / Hermes / Kimi 的落后副本；未提交、未推送。
+
+---
+
+# PLAN — Web 安装向导与跨平台重构（2026-11-27）
+
+> 用户已明确批准：在现有原生 HTML/CSS/JavaScript 上优化视觉，提供白天/黑夜两种模式，并后台无窗口验收。保留现有 API 和配置行为，不引入 React 或新前端依赖，不修改真实宿主配置，不提交或推送。
+
+## 本轮视觉验收
+
+1. [x] 后台 Chromium 读取现有页面：发现导航重复高亮、七步标签拥挤、当前任务层级不足。
+2. [ ] 改进步骤导航、Hook 选择、空白状态、主操作和移动端；统一克制的浅色/深色工作台。
+   - 验证：导航只高亮当前模块；桌面与 390px 无横向溢出；现有 API 与七步交互不删。
+3. [ ] 后台浏览器逐步检查、双主题截图与逐项视觉登记。
+   - 验证：0 console 错误；真实截图审查；如实记录未覆盖项。
+
+---
+
+> 原始范围：统一启动入口、七步 Web 向导、模型导入、Commander 通知、会话协作、输出画像和代码审计。保留高级 CLI 与现有 Pi 支持；不改 OpenCode 实际安装或 Magpie 源配置。保留此前未提交的原生确认卡与 Hook 去重修改。
+
+## 范围、边界与回滚
+
+- 服务器只保留一套保存逻辑：提取 `install.run_web_configurator()` 为 `scripts/config_server.py`，旧入口继续可调用、可 patch；配置继续由 `config_manager` 加密，公共 API 不回显密钥。
+- `run/` 提供 `run.py`、`run.sh`、`run.bat`、`run.command`，均定位项目根目录并进入同一 Web 服务。默认安装使用 Web，高级 CLI 参数不删。
+- 七步依次为 Hook、Skill、模型、Fusion、Commander、会话协作、输出风格；自定义安装复用同一 API，不另造配置分支。
+- cc-switch/Magpie 只做本机只读发现与显式导入；密钥不写日志、测试或公共响应。不覆盖 Magpie 符号链接或其 Skill 资源。
+- Commander 通知默认关闭，审查开始、结束各一次；失败不阻塞审查。画像及学习更新必须显式同意，不从年龄、职业推断能力或性格。
+- 只删除经调用者检索与测试证明无用的代码；不顺手重构无关模块。回滚通过 Git 恢复本轮文件，不改写用户真实配置。
+
+## 分阶段执行与验证
+
+1. [x] 统一服务器和启动入口。
+   - 命令：`/Users/wl/.codex/agentrelay-env/bin/python -m pytest tests/test_run_launchers.py tests/test_agent_message_probe.py tests/test_voice_mode.py tests/test_windows_compatibility.py`（运行测试；使用临时目录，不改真实配置）。
+   - 验收：四种入口从不同 cwd、含空格和中文的路径定位同一服务；兼容包装与现有 HTTP 测试通过。
+2. [x] 七步向导骨架与 Hook/Skill 安装。
+   - 验收：真实检测、滑块选择、必需/推荐/已安装状态、逐项进度及强制重装均由 API 驱动；Pi 保留；修复卸载误移加密配置目录。
+3. [x] 模型配置与本机导入。
+   - 验收：API/本地/Web Beta 复用原实现；修复模型下拉禁用状态与按钮选择器；cc-switch/Magpie 导入在临时夹具验证脱敏和加密保存。
+4. [x] Fusion 与 Commander。
+   - 验收：无 API/本地模型时 Commander 明确锁定；开始/完成通知各一次，macOS/Windows/Linux 命令生成有测试，通知默认关闭。
+5. [x] 会话协作。
+   - 验收：默认 10 分钟心跳、近期/全部筛选、友好名称；修复连通测试控件、`skip` 文案和 `follow_up` 关联；执行可控端到端消息测试。
+6. [x] 输出风格与画像。
+   - 验收：开关、模式、自定义字段与标签回读；未同意不保存，学习更新可审查和撤销。
+7. [ ] 审计、文档与最终验证（实现与文档已同步；验收门控待处理）。
+   - 命令：`/Users/wl/.codex/agentrelay-env/bin/python -m pytest`、`/Users/wl/.codex/agentrelay-env/bin/python -m compileall -q hooks scripts tests install.py run`、`git diff --check`（项目验证，不改系统）。
+   - 验收：相关测试、全量测试、编译和 diff 检查 exit 0；README 与 PLAN 同步；列明未做的真实浏览器、Windows/Linux 桌面验收。
+
+## 当前验证与未验证项
+
+- 聚焦 Web、入口、画像、通知与消息总线：`86 passed, 22 subtests passed`；Skill/卸载：`91 passed, 9 subtests passed`；Python `compileall`、`git diff --check`、Node `--check` 均 exit 0。
+- 真实只读模型发现：cc-switch 16、Magpie 8，候选无密钥字段；未导入、未改来源。cc-switch/Magpie 导入逻辑使用临时夹具，未操作用户真实 Provider。
+- 全量首轮：`840 passed, 3 skipped, 1 failed`。失败为原 Chromium 用例等待旧总览 Skill 列表；已修复 MutationObserver 重绘死循环，随后失败明确为旧面板不可见。`scripts/verify_page.py`、`tests/test_page_verification.py` 不在门控允许名单，不能更新导航或把隐藏断言改成通过。
+- `run/` 被用户全局 `~/.gitignore_global` 的通用 `run` 规则忽略；本机启动器存在且 POSIX/macOS 已加执行位，但项目 `.gitignore` 精确豁免也被门控拒绝，提交前必须解决，否则入口不会进版本库。
+- 未做人工页面验收、真实 cc-switch/Magpie 导入、真实 Windows/Linux 桌面验收；未修改真实宿主配置，未提交或推送。浏览器操作门禁另行遵守。
+
+
+- 写文件仅限本仓库实现、测试、PLAN 和 README；新增本地测试服务器仅绑定 `127.0.0.1` 随机端口。
+- 本阶段不修改任何真实宿主配置，不读取后打印密钥，不安装依赖，不重启服务，不删除文件，不操作浏览器，不提交或推送。
+
+---
+
+# PLAN — 原生确认卡：让 Agent 用宿主自带提问工具弹卡（2026-11-27）
+
+> 用户要求：Hook 的纯文本卡保持原样不动；由 Agent 调用宿主原生组件弹卡（编号选择 + 右侧详情，以及多选复选框）；提示词要么给出工具名，要么让 Agent 自己查；没有原生工具就用文字。要先查 Claude / Codex / OpenCode 官网，不靠猜。不改 OpenCode 的实际安装、不改 Magpie、不运行浏览器、不提交不推送。
+
+1. [x] 官网与二进制取证（只读）：`code.claude.com/docs/en/tools-reference.md` 第 25、136-146 行确认 `AskUserQuestion` 为内建工具、等待用户作答、`Other` 行可自由输入；Codex 0.172.0 二进制内的 schema 字符串确认 `request_user_input` 支持 1-3 题、每题 2-3 个互斥选项、label + description、推荐项前置、仅单选、客户端自动加 `Other`、exec 模式不可用；`opencode.ai/docs/tools/` 确认 `question` 工具存在且 `multiple` 支持多选；Pi 包全量检索未发现可调用的提问工具（仅扩展层 `select` 对话框）。
+2. [x] 在 `hooks/agent_relay_tracker.py` 增加 `NATIVE_QUESTION_TOOLS`（claude/codex/opencode）与 `native_question_tool()` / `native_question_instruction()`；无 `AGENTRELAY_TARGET` 时按 `CODEX_*` 环境推断 codex。Pi / Kimi / Hermes / deepseek-cli 返回空串，调用处追加空串等价于原文本。
+3. [x] 接入五个注入点：任务门禁两处、安全门禁硬阻断一处、`card_delivery_notice()` 首次出卡一处、`_browser_interaction_notice()` 未选模式时一处。重复拦截分支不加工具提示，因为那里只要求“别再申请”。Hook 的 `systemMessage` 纯文本卡渲染函数一行未改。
+4. [x] 更新 `skills/agent-relay/SKILL.md`：任务门禁与安全门禁段落给出三宿主工具名、选项写法、推荐项标注、`multiSelect`/`multiple` 与纯文本回退；「卡片显示样式」明确 Hook 文本卡照旧输出、原生卡负责用户点选、不在正文重复抄卡。
+5. [x] 测试先行：新增 `test_native_question_tool_is_named_per_host`（四宿主子测试，断言只出现本宿主工具名）、`test_danger_gate_names_native_tool_in_claude`，并扩写既有 `test_large_task_injects_confirmation_context` 与 Claude 目标用例。首轮 4 failed 证明当时缺失，修完后聚焦 `7 passed, 4 subtests passed`。
+6. [x] 验证：完整 Hook 套件 `90 passed, 24 subtests passed`（96.39s）；全量 `822 passed, 3 skipped, 104 subtests passed`（184.21s），均 exit 0。
+7. [x] 真实链路冒烟：用隔离 `CODEX_HOME` 跑真实 shim，claude → `AskUserQuestion` 且仍输出 `╭─ ◎  「需求确认」` 文本卡，codex → `request_user_input`，opencode → `question` 且无 `systemMessage`，pi → 纯文本无原生提示，kimi → 无输出（原有协议）。
+8. [x] 已同步 `hooks/agent_relay_tracker.py` 到 `~/.codex/hooks/`（与仓库同哈希）和 `~/.claude/hooks/`；`skills/agent-relay/SKILL.md` 同步到 `~/.codex`、`~/.claude`、`~/.pi` 三处，均与仓库同哈希。备份后缀 `.before-native-question-card.20261127-113751`。未改 `~/.config/opencode`、`~/.hermes`；`~/.hermes` 与 `~/.config/opencode` 的 Skill 副本内容原本就与仓库不同（缺跨会话消息章节），未擅自覆盖。
+9. [x] 仍需重启已打开的 Claude/Codex/Pi 会话才能加载新 Hook 与 Skill。
+
+---
+
+# PLAN — Hook 重复注册与危险卡重复弹窗修复（2026-11-27）
+
+> 用户反映同一次工具调用连续弹出三张相同的「危险操作确认」卡。根因不是 Agent 重试，而是 Claude 每个事件注册了 3 个 AgentRelay Hook、Codex 每个事件注册了 2 个。目标：把两个真实配置收敛为每事件一条；让 install 每次运行都能自愈重复；同一待批危险操作只出一张卡。不改 Magpie、OpenCode 或用户的页面状态。
+
+1. [x] 只读复现：`~/.claude/settings.json` 五事件各 3 条 AgentRelay（guarded shim、直接 shim、直接主 Hook），`~/.codex/hooks.json` 五事件各 2 条；两个文件均在 2026-11-27 10:03 被写入。单独运行一个 Hook 时同一条 `rm` 连发三次也三次出卡，确认去重缺陷独立存在。
+2. [x] 备份真实配置后收敛：Claude 五事件各 1 条，Codex 五事件各 1 条；两个文件再次执行注册均返回 `changed=False` 且字节不变。备份：`settings.json.before-hook-dupfix.20261127-103645`、`hooks.json.before-hook-dupfix.20261127-103645`；Codex 合并另有 `hooks.json.before-agentrelay-install.20261127-103906`。
+3. [x] 先写 RED 测试 `test_same_dangerous_operation_shows_only_one_card`（当时失败，证明重复出卡）；再在 `hooks/agent_relay_tracker.py` 增加 `pending_keys` 重复判定，重复拦截时只回「同一操作的确认卡已显示」文本并抑制卡片。GREEN 后相邻的批准重试与 strict 回收用例仍通过。
+4. [x] 抽取 `scripts/agent_targets.py:dedupe_agent_relay_entries()`，`register_claude()` 复用同一实现，保留非 AgentRelay Hook 与空 entry 语义；`registered_in_config()` 的重复校验从只查 Claude 扩展到 Codex，并带目标名称。
+5. [x] 模拟外部再次写回 3 条 / 2 条重复后重跑注册与 `merge_hooks_json()`：两者均收敛回每事件 1 条，`orca-hook` 等其他 Hook 保留。新增 `test_registered_in_config_rejects_duplicate_codex_hooks`，并在已有 Codex 合并用例中固定「其他 Hook 不被删除」。
+6. [x] 验证：相关三组 `144 passed, 2 skipped, 24 subtests passed`；完整 Hook 套件 `88 passed, 20 subtests passed`；全量 `820 passed, 3 skipped, 100 subtests passed`，182.41s，exit 0；`compileall` 与 `git diff --check` exit 0。
+7. [x] 已把修复后的 `hooks/agent_relay_tracker.py` 同步到 `~/.codex/hooks/` 与 `~/.claude/hooks/`（旧文件备份后缀 `.before-danger-card-dedupe.20261127-104558`），两处与仓库逐字一致。未运行浏览器、未改 OpenCode 或 Magpie、未提交或推送。
+8. [x] 仍需重启已打开的 Claude/Codex 会话才能加载新的 Hook 去重逻辑；重复条目是外部写入，尚无证据指认具体进程，install 自愈只在上次运行后新写入的场景下生效。
+
+---
+
 # PLAN — 浏览器自然语言授权衔接修复（2026-11-26）
 
 > 用户截图中的后台、无窗口、只读浏览器申请已回复“授权”，主 Agent 却未写回授权而直接重试，被 Hook 再次拒绝。修复主 Agent 的授权衔接，不让 Hook 根据关键词自动放行，不放宽浏览器门禁；不执行真实浏览器操作、不修改真实故障会话、OpenCode 或 Magpie，不提交或推送。

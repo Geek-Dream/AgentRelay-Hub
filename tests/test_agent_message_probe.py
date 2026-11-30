@@ -58,7 +58,7 @@ class MessageProbeTests(unittest.TestCase):
         self.bus.heartbeat("claude:two")
         self.bus.heartbeat("pi:three")
 
-        peers = probe_module.list_peers(self.bus)
+        peers = probe_module.list_peers(self.bus, "live")
 
         self.assertEqual(
             {peer["address"] for peer in peers},
@@ -66,6 +66,16 @@ class MessageProbeTests(unittest.TestCase):
         )
         self.assertNotIn("endpoint", peers[0])
         self.assertNotIn("secret", str(peers))
+
+    def test_recent_live_and_all_scopes_have_distinct_online_semantics(self):
+        self.now += 400
+        recent = probe_module.list_peers(self.bus, "recent")
+        self.assertEqual({peer["address"] for peer in recent}, {"codex:one", "claude:two", "pi:three"})
+        live = probe_module.list_peers(self.bus, "live")
+        self.assertEqual({peer["address"] for peer in live}, set())
+        historical = probe_module.list_peers(self.bus, "all")
+        self.assertEqual({peer["address"] for peer in historical}, {"codex:one", "claude:two", "pi:three"})
+        self.assertTrue(all("display_name" in peer and "age_seconds" in peer for peer in historical))
 
     def test_probe_fans_out_and_only_correlated_replies_are_connected(self):
         result = probe_module.start_probe(
@@ -209,6 +219,53 @@ class MessageProbeHttpTests(unittest.TestCase):
                 finally:
                     close = Request(base_url + "/api/close", data=b"{}", method="POST")
                     urlopen(close, timeout=5).close()
+                    thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(failures, [])
+    def test_task_http_actions_preserve_related_task_and_skip_semantics(self):
+        import install
+
+        with tempfile.TemporaryDirectory(prefix="agent-task-http-") as directory:
+            home = Path(directory)
+            bus = bus_module.MessageBus(home / "messages.sqlite3")
+            for address in ("codex:sender", "claude:recipient"):
+                host, session_id = address.split(":", 1)
+                bus.register(address, session_id=session_id, name=session_id, workspace=str(PROJECT_ROOT))
+            opened = threading.Event()
+            location = []
+            failures = []
+            def run_server():
+                try:
+                    install.run_web_configurator()
+                except Exception as exc:
+                    failures.append(exc)
+            thread = threading.Thread(target=run_server, daemon=True)
+            with patch.object(install, "CODEX_HOME", home), \
+                    patch.object(install.webbrowser, "open", side_effect=lambda url: (location.append(url), opened.set())), \
+                    patch.dict("os.environ", {"CODEX_HOME": str(home), "AGENTRELAY_MESSAGE_DB": str(home / "messages.sqlite3")}):
+                thread.start()
+                self.assertTrue(opened.wait(5))
+                try:
+                    def send(action, related=""):
+                        request = Request(location[0] + "/api/messages/send", data=json.dumps({
+                            "sender": "codex:sender", "targets": ["claude:recipient"],
+                            "body": "read only review", "review_action": action,
+                            "review_reason": "controlled HTTP integration test",
+                            "related_task_id": related,
+                        }).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+                        with urlopen(request, timeout=5) as response:
+                            return json.load(response)
+                    original = send("new")
+                    followed = send("follow_up", original["sent"][0]["task_id"])
+                    self.assertEqual(followed["failed"], [])
+                    delivered = bus.inbox("claude:recipient", peek=True)
+                    self.assertEqual(delivered[1]["task_id"], original["sent"][0]["task_id"])
+                    skipped = send("skip")
+                    self.assertEqual(skipped["sent"], [])
+                    self.assertEqual(len(skipped["skipped"]), 1)
+                    self.assertEqual(len(bus.inbox("claude:recipient", peek=True)), 2)
+                finally:
+                    urlopen(Request(location[0] + "/api/close", data=b"{}", method="POST"), timeout=5).close()
                     thread.join(5)
             self.assertFalse(thread.is_alive())
             self.assertEqual(failures, [])

@@ -36,13 +36,21 @@ def _public_peer(peer: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def list_peers(bus: MessageBus) -> list[dict[str, Any]]:
-    """List registered sessions that are fresh enough to receive a real probe."""
-    return [
-        _public_peer(peer)
-        for peer in bus.list_agents(include_offline=False)
-        if not peer.get("stale")
-    ]
+def list_peers(bus: MessageBus, scope: str = "recent") -> list[dict[str, Any]]:
+    """Default to ten-minute sessions; older sessions remain explicitly visible."""
+    peers = bus.list_agents(include_offline=scope == "all")
+    if scope not in {"recent", "live", "all"}:
+        raise ValueError("会话筛选必须是 recent、live 或 all")
+    result = []
+    for peer in peers:
+        age = max(0.0, bus.now() - float(peer.get("last_seen") or 0))
+        if scope != "all" and age > (300 if scope == "live" else 600):
+            continue
+        result.append({
+            **_public_peer(peer), "live": not peer.get("stale"), "age_seconds": age,
+            "display_name": str(peer.get("name") or "").strip() or f"{peer.get('host', 'Agent')} · {str(peer.get('workspace') or peer.get('session_id') or '').split('/')[-1]}",
+        })
+    return result
 
 
 def _message_ids(message_ids: list[str]) -> list[str]:
@@ -96,7 +104,7 @@ def start_probe(bus: MessageBus, sender: str, targets: list[str]) -> dict[str, A
     if source in recipients:
         raise MessageBusError("An agent cannot probe itself")
 
-    live = {peer["address"]: peer for peer in list_peers(bus)}
+    live = {peer["address"]: peer for peer in list_peers(bus, "live")}
     for address in (source, *recipients):
         if address not in live:
             raise MessageBusError(f"Agent is not live: {address}")

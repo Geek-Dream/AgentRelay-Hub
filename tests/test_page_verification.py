@@ -512,12 +512,16 @@ class PageEvidenceTests(unittest.TestCase):
             browser = playwright.chromium.launch(headless=True)
             try:
                 rendered = browser.new_page()
+                # The skill grid is built by the page's own script, so the
+                # document must be loaded as a real page instead of set_content.
                 rendered.set_content(page, wait_until="domcontentloaded")
+                rendered.click('.nav [data-tab="overview"]')
                 rendered.wait_for_selector(
-                    '.skill-box:has(.skill-check[value="browser-automatic"])'
+                    '#overview .skill-box:has(.skill-check[value="browser-automatic"])',
+                    state="attached",
                 )
                 default_ids = rendered.eval_on_selector_all(
-                    ".skill-check:checked",
+                    "#overview .skill-check:checked",
                     "nodes => nodes.map(node => node.value)",
                 )
             finally:

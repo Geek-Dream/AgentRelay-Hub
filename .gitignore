@@ -3,6 +3,14 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
+# The launcher directory is source, even when a global ignore rule covers "run".
+!/run/
+!/run/run.py
+!/run/run.sh
+!/run/run.bat
+!/run/run.command
+/run/__pycache__/
+
 # AgentRelay runtime state and private data
 runtime/
 .agentrelay/

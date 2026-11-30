@@ -64,7 +64,18 @@ TRACKER_DIR = CODEX_DIR / "agent_relay_tracker"
 HISTORY_DIR = TRACKER_DIR / "history"
 SESSIONS_DIR = TRACKER_DIR / "sessions"
 PROBLEMS_DIR = TRACKER_DIR / "problems"
-LOGS_DIR = TRACKER_DIR / "logs"
+
+
+def _tracker_logs_dir() -> Path:
+    """Resolve logs against the current CODEX_DIR, not the import-time one.
+
+    These paths are written to, so a caller that redirected CODEX_DIR must not
+    keep appending into the real home directory.
+    """
+    return CODEX_DIR / "agent_relay_tracker" / "logs"
+
+
+LOGS_DIR = _tracker_logs_dir()
 
 
 def _load_stdio_encoding():
@@ -120,17 +131,25 @@ ARCHIVE_MATCH_THRESHOLD = 0.68
 ARCHIVE_RECORDS_FILENAME = "已完成任务.jsonl"
 
 CURRENT_FILE = TRACKER_DIR / "current.json"
-EVENTS_FILE = TRACKER_DIR / "events.jsonl"
 LOCK_FILE = TRACKER_DIR / ".lock"
+
+
+def _events_file() -> Path:
+    """Resolve the event log against the current CODEX_DIR (see _tracker_logs_dir)."""
+    return CODEX_DIR / "agent_relay_tracker" / "events.jsonl"
+
+
+EVENTS_FILE = _events_file()
 
 # 求援提醒升级计划。发出第 n 次提醒后如果模型仍放弃（未发起外援
 # 协作、问题未解决），等待对应秒数进入下一步：
 #
 #   第 1 次提醒 -> 等 600 秒 -> 第 2 次提醒
 #   第 2 次提醒 -> 等 300 秒 -> 第 3 次提醒（最后一次）
-#   第 3 次提醒 -> 等 300 秒 -> Hook 直接强制执行外援调用
+#   第 3 次提醒 -> 等 300 秒 -> 交接给 Agent 自行决定（不再自动外发）
 #
-# 强制执行由 Hook 后台启动 agent_relay.py，结果就绪后注入后续上下文。
+# 早期版本在这一步会在后台启动 agent_relay.py，把用户原始 prompt 当作
+# 参数发给外部网页模型。那是未经同意的外发，已移除；现在只发一条说明。
 RELAY_ESCALATION_WAIT_SECONDS = {1: 600, 2: 300, 3: 300}
 RELAY_MAX_SIGNALS = 3
 
@@ -861,7 +880,7 @@ def ensure_dirs():
         exist_ok=True,
     )
 
-    LOGS_DIR.mkdir(
+    _tracker_logs_dir().mkdir(
         parents=True,
         exist_ok=True,
     )
@@ -881,8 +900,9 @@ def ensure_dirs():
             )
 
     # 初始化 events.jsonl
-    if not EVENTS_FILE.exists():
-        EVENTS_FILE.touch()
+    events_file = _events_file()
+    if not events_file.exists():
+        events_file.touch()
 
     # 初始化锁文件
     if not LOCK_FILE.exists():
@@ -1060,15 +1080,23 @@ def read_state(session_id=None, agent_id=None):
         )
 
 def atomic_write_json(path, value):
-    """原子写入 JSON，避免并发读取半截文件。"""
+    """原子写入 JSON，避免并发读取半截文件或互相覆盖临时文件。"""
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_file = path.with_suffix(path.suffix + ".tmp")
-
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(value, f, ensure_ascii=False, indent=2)
-
-    os.replace(temp_file, path)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent),
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
 
 def write_problem_snapshot(state):
@@ -1207,7 +1235,7 @@ def log_event(
     }
 
     with open(
-        EVENTS_FILE,
+        _events_file(),
         "a",
         encoding="utf-8",
     ) as f:
@@ -1226,7 +1254,7 @@ def write_tracker_log(message, level="WARNING"):
     ensure_dirs()
 
     try:
-        log_file = LOGS_DIR / "error.log"
+        log_file = _tracker_logs_dir() / "error.log"
 
         with open(
             log_file,
@@ -1775,6 +1803,39 @@ def _segment_words(segment):
         for token in segment.tokens
         if token.kind == "word"
     ]
+
+
+def _chained_delete_hints(command, *, home, cwd, mode):
+    """Managed recycler command for each delete segment in a rejected chain.
+
+    Returns at most one hint per distinct target. A segment the recycler cannot
+    represent (globs, symlinks, a non-delete segment) is skipped rather than
+    guessed, so the hint list is always directly executable.
+    """
+    hints = []
+    seen = set()
+    try:
+        policy = _shared_script_module("deletion_policy")
+    except (ImportError, OSError, ValueError, TypeError):
+        return hints
+    for segment in _shell_command_segments(command):
+        words = _segment_words(segment)
+        if not words:
+            continue
+        try:
+            text = shlex.join(words)
+        except (ValueError, TypeError):
+            continue
+        try:
+            replacement = policy.safe_delete_command(
+                text, home=home, cwd=cwd, mode=mode,
+            )
+        except (OSError, ValueError, TypeError):
+            continue
+        if replacement and replacement not in seen:
+            seen.add(replacement)
+            hints.append(replacement)
+    return hints
 
 
 POWERSHELL_COMMAND_ALIASES = {
@@ -3317,6 +3378,52 @@ def render_tool_gate_card(tool_name, tool_input, reason):
     return "\n".join(lines)
 
 
+NATIVE_QUESTION_TOOLS = {
+    "claude": (
+        "AskUserQuestion",
+        "每题写 header（12 字以内）和一句 question，每个选项给 label 与 description；"
+        "单选时选项说明会显示在右侧详情区，需要用户同时勾选多项时设 multiSelect=true。"
+        "每题 2-4 个选项，最多 4 题；Other 由宿主自动添加，不要自己造。",
+    ),
+    "codex": (
+        "request_user_input",
+        "每题 2-3 个互斥选项，每个选项有 label 和 description，"
+        "推荐项放第一位并在 label 后加 (Recommended)；最多 3 题；"
+        "该工具只支持单选，需要多选时拆成多题；Other 由宿主自动添加，不要自己造。",
+    ),
+    "opencode": (
+        "question",
+        "每题给简短 header、一句 prompt 和若干 choices；"
+        "需要用户勾选多项时设 multiple=true；用户始终可以自由作答。",
+    ),
+}
+
+
+def native_question_tool():
+    """Name the host's native question tool so the Agent pops a real card."""
+    target = normalize_text(os.environ.get("AGENTRELAY_TARGET")).lower()
+    if not target and (
+        os.environ.get("CODEX_HOME")
+        or os.environ.get("CODEX_THREAD_ID")
+        or os.environ.get("CODEX_SESSION_ID")
+    ):
+        target = "codex"
+    return NATIVE_QUESTION_TOOLS.get(target)
+
+
+def native_question_instruction(extra=""):
+    """Tell the Agent to use the host's native card; empty when it has none."""
+    tool = native_question_tool()
+    if tool is None:
+        return ""
+    name, usage = tool
+    return (
+        f"确认方式：本宿主有原生提问工具 {name}，直接用它弹出带选项的确认卡让用户点选，"
+        f"不要把同一张卡抄成正文等用户打字回复。{extra}{usage}"
+        f"宿主没有 {name} 时，改用纯文本确认卡并等用户回复。\n"
+    )
+
+
 def visible_hook_cards_enabled():
     """Default to the direct Codex Hook; explicit targets retain their adapters."""
     target = normalize_text(os.environ.get("AGENTRELAY_TARGET")).lower()
@@ -3445,6 +3552,17 @@ def card_delivery_notice(gate, request_hash):
     except (ImportError, ValueError, TypeError):
         first = gate.get("card_shown_sha256") != request_hash
     if first:
+        tool = native_question_tool()
+        if tool is not None:
+            name, usage = tool
+            return True, (
+                "[AgentRelay 任务门禁 · 严格变更约束 · 确认卡已显示]\n"
+                "需求卡/确认卡内容已展示给用户，不要重复抄写整张卡。"
+                f"批准动作改用原生提问工具 {name} 弹一张带选项的选择卡，"
+                "选项写清“批准当前范围”“调整范围”“拒绝”；"
+                f"用户点选后再按语义审批桥写回。{usage}\n"
+                "用户明确批准前只能只读检查，不得写入、调用 Fusion、Commander 或其他协作模型。"
+            )
         return True, (
             "[AgentRelay 任务门禁 · 严格变更约束 · 确认卡已显示]\n用户已看到唯一一张需求卡/确认卡，不要重复展示或要求二次确认。"
             "等待用户明确批准前只能只读检查，不得写入、调用 Fusion、Commander 或其他协作模型。"
@@ -3615,6 +3733,13 @@ def _browser_interaction_notice(
             f"{cancel_command}\n"
         )
         + "授权只对完全相同的下一次工具调用生效一次；修改命令、选择器或步骤文件后必须重新选择。"
+        + (
+            "\n" + native_question_instruction(
+                "把这组“后台无感运行 / 前台可见运行 / 取消”选项放进原生卡让用户点选，"
+                "不要只发正文等用户打字。"
+            )
+            if not selected_mode else ""
+        )
     )
 
 
@@ -4313,14 +4438,34 @@ def voice_context(state):
     """Read the persisted mode on each prompt, so Web and slash changes agree."""
     try:
         module = _shared_script_module("voice_mode")
+        agent_id = normalize_text(os.environ.get("AGENTRELAY_TARGET")).lower()
+
+        def render(mode):
+            # Older installed copies only accept the mode; keep them working
+            # without losing the profile injection on current ones.
+            try:
+                base = module.instruction(mode, home=CODEX_DIR, agent_id=agent_id)
+            except TypeError:
+                base = module.instruction(mode)
+            # The evolution hint tells the model how to record a signal. It is
+            # appended only when the installed copy supports it, and it never
+            # writes anything itself: only the user's own `accept` does.
+            hint = ""
+            if hasattr(module, "learn_hint"):
+                try:
+                    hint = module.learn_hint(mode, home=CODEX_DIR) or ""
+                except TypeError:
+                    hint = module.learn_hint() or ""
+            return "\n\n".join(part for part in (base, hint) if part)
+
         stored = state.get("voice") if isinstance(state.get("voice"), dict) else {}
         explicit = str(stored.get("mode") or "")
         if explicit and explicit == module.current_mode(home=CODEX_DIR):
             # Avoid a disk read for ordinary turns after the first hook notice.
-            return module.instruction(explicit)
+            return render(explicit)
         mode = module.current_mode(home=CODEX_DIR)
         state["voice"] = {"mode": mode}
-        return module.instruction(mode)
+        return render(mode)
     except (ImportError, OSError, ValueError, TypeError) as exc:
         log_event("voice_context_error", {"error": str(exc)})
         return ""
@@ -4355,7 +4500,8 @@ def update_task_gate_for_prompt(state, prompt):
             f"本次请求需要先确认：{reasons}。\n"
             "先读取并遵循 AgentRelay Skill，向用户展示简短的需求卡/确认卡，"
             "说明修改范围、关键风险和验证方式。用户明确批准前，不要写入文件，"
-            "也不要调用 Fusion、Commander 或其他协作模型。只读检查可以继续。"
+            "也不要调用 Fusion、Commander 或其他协作模型。只读检查可以继续。\n"
+            + native_question_instruction()
         )
 
     classification = classify_task_request(
@@ -4422,7 +4568,8 @@ def update_task_gate_for_prompt(state, prompt):
         f"本地规则先要求确认：{reasons}。\n"
         "先读取并遵循 AgentRelay Skill，向用户展示简短的需求卡/确认卡，说明"
         "修改范围、关键风险和验证方式。用户明确批准前，只允许读取、搜索和"
-        "安全测试，不要写入文件，也不要调用 Fusion、Commander 或其他协作模型。"
+        "安全测试，不要写入文件，也不要调用 Fusion、Commander 或其他协作模型。\n"
+        + native_question_instruction()
     )
 
 
@@ -4734,9 +4881,27 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
                 pass
             if mode != "relaxed" and danger_reason == "删除文件或目录":
                 if len(_shell_command_segments(command)) > 1:
+                    # A chain cannot be approved at once, but naming the managed
+                    # recycler (or why there is none) gives the Agent a usable
+                    # next step instead of making it guess.
+                    hints = _chained_delete_hints(
+                        command, home=CODEX_DIR, cwd=command_cwd, mode=mode,
+                    )
+                    if hints:
+                        next_step = (
+                            "\n本链可用的受控命令（每条单独一次工具调用，不要合并）：\n"
+                            + "\n".join(hints)
+                        )
+                    else:
+                        next_step = (
+                            f"\n当前 {mode} 模式无法为这些目标生成受控回收命令："
+                            "具名证据文件（如 agentrelay-*、*-screenshot.png）或 strict 模式才适用。"
+                            "请改为逐个目标单独确认后再执行，不要合并成一条命令。"
+                        )
                     return False, (
                         "[AgentRelay 安全门禁]\n危险命令与其他命令串联时，不允许整链一次批准。"
                         "请拆成独立步骤，先确认删除目标并移入回收站，再单独执行下载或验证。"
+                        + next_step
                     )
                 replacement = None
                 if mode == "standard":
@@ -4819,18 +4984,28 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
             approvals["pending_commands"] = approvals.get("pending_commands") or {}
             if tool_is_shell(tool_name):
                 approvals["pending_commands"][solution_key] = command
+            repeated = solution_key in (approvals.get("pending_keys") or [])
             approvals["pending_keys"] = _append_unique(
                 approvals.get("pending_keys", []),
                 solution_key,
                 16,
             )
             write_state(state, session_id=session_id)
+            if repeated:
+                return False, (
+                    "[AgentRelay 安全门禁]\n"
+                    f"检测到高风险操作：{danger_reason}。\n"
+                    "同一操作的确认卡已显示，等待用户明确批准或拒绝。"
+                    "不要重试、改参数绕过或重复申请；用户未回复前只做只读检查，"
+                    "需要继续时先询问用户，或改用不需要该危险操作的方法。"
+                )
             return False, (
                 "[AgentRelay 安全门禁]\n"
                 f"检测到高风险操作：{danger_reason}。\n"
                 "该工具调用尚未获得用户批准，已硬阻断。请向用户展示确认卡，"
                 "说明命令用途、影响范围和验证方式。用户明确批准后，只允许"
-                "完全相同的工具输入重试一次；修改命令或参数需要重新确认。"
+                "完全相同的工具输入重试一次；修改命令或参数需要重新确认。\n"
+                + native_question_instruction()
             )
 
         gate = state.get("task_gate")
@@ -5642,7 +5817,8 @@ def get_trigger_conditions(state):
     与当前未解决问题匹配，最终由 Agent 判断。首次提醒发出后，若
     模型放弃（问题仍未解决且未进入外援协作），按
     RELAY_ESCALATION_WAIT_SECONDS 的间隔升级重发，第 3 次提醒后
-    仍无响应则转为 Hook 直接强制执行（force_due）。
+    仍无响应则交接给 Agent 自行决定（force_due）。Hook 绝不代为
+    调用外部模型，也不发送任何会话内容。
     """
 
     retry_count = int(
@@ -5967,8 +6143,16 @@ def load_forced_relay_config_manager():
     for candidate in candidates:
         if candidate is None or not candidate.is_file():
             continue
+        sibling_dir = str(candidate.parent)
+        added_path = False
         try:
             import importlib.util
+            # config_manager imports its siblings (voice_mode) by bare name, so
+            # the script directory has to be importable for those deferred
+            # imports to resolve when this runs outside a normal install.
+            if sibling_dir not in sys.path:
+                sys.path.insert(0, sibling_dir)
+                added_path = True
             spec = importlib.util.spec_from_file_location(
                 "agentrelay_forced_relay_config", candidate,
             )
@@ -5976,6 +6160,11 @@ def load_forced_relay_config_manager():
             spec.loader.exec_module(module)
             return module
         except Exception:
+            if added_path:
+                try:
+                    sys.path.remove(sibling_dir)
+                except ValueError:
+                    pass
             continue
     return None
 
@@ -6113,6 +6302,10 @@ def build_forced_relay_question(state):
 def launch_forced_relay(state):
     """
     后台启动 agent_relay.py 强制执行外援调用。
+
+    ⚠️ 已无调用者。保留仅因 collect_forced_relay_result 与旧状态文件
+    还在引用同一批产物路径；不要把本函数接回 emit_relay_trigger，
+    它会把用户原始 prompt 发给外部模型。
 
     Hook 自身有超时限制（Codex 默认 10 秒），而在线模型调用需要打开
     浏览器、耗时数分钟，因此这里只负责点火（Popen 立即返回），结果由
@@ -6298,13 +6491,13 @@ def emit_relay_trigger(state, hook_event_name="PostToolUse"):
     2. 达到求援门槛或出现直接行动句式候选：考虑调用支援模型
        （第 1 次提醒；被放弃后按 RELAY_ESCALATION_WAIT_SECONDS
        升级重发第 2、3 次）
-    3. 第 3 次提醒后仍无响应：Hook 直接强制执行外援调用，
-       结果就绪后注入上下文（collect_forced_relay_result）
+    3. 第 3 次提醒后仍无响应：发给 Agent 一条交接说明，由它自行
+       决定用 Fusion 还是显式调用外援。Hook 不代为外发。
 
     注意：
     - 提醒本身不是调用命令，也不是已经确认的触发结论
-    - 强制执行只在升级阶梯的最后一步发生，且每个问题只启动一次
-    - 除强制执行投递外，不修改 state["relay_triggered"]
+    - 从未有过自动外发；用户原始 prompt 不会被自动送出
+    - 除交接说明外，不修改 state["relay_triggered"]
     """
 
     # Kimi Code 只有 Stop 事件的阻断原因会写入模型上下文（其余事件的
@@ -6334,16 +6527,23 @@ def emit_relay_trigger(state, hook_event_name="PostToolUse"):
     if delivery:
         notices.append(delivery)
 
-    # 第 3 次提醒后等待期满仍无响应：直接强制执行。
+    # 第 3 次提醒后等待期满仍无响应：只提示模型自己决定，不代为外发。
+    # 自动调用会把用户原始 prompt 发给外部模型，属于未经同意的发布。
     if (
         conditions.get("force_due")
         and state.get("relay_force_state") in {
             None, "provider_not_configured", "web_assist_disabled",
         }
     ):
-        launch_notice = launch_forced_relay(state)
-        if launch_notice:
-            notices.append(launch_notice)
+        state["relay_force_state"] = "handed_to_agent"
+        notices.append(
+            "[AgentRelay 外援提醒 · 最后一次]\n"
+            "Candidate 提醒已发出 3 次，问题仍未解决。Hook 不会代为调用外部模型，"
+            "也不会把会话内容发出去。请自行判断：\n"
+            "- 用 Fusion 让本地助手分头调查（推荐，数据不出本机）；\n"
+            "- 或按 AgentRelay Skill 显式调用外援，由你确认发送范围；\n"
+            "- 或直接向用户说明卡点并请求指示。"
+        )
 
     reminder_recorded = False
 
@@ -9461,7 +9661,9 @@ def handle_hook_event(
             emit_pre_tool_deny(
                 deny_reason,
                 system_message=None if (
-                    quiet_gate or "同一操作的文本申请已显示" in deny_reason
+                    quiet_gate
+                    or "同一操作的文本申请已显示" in deny_reason
+                    or "同一操作的确认卡已显示" in deny_reason
                 ) else render_tool_gate_card(
                     tool_name,
                     tool_input,

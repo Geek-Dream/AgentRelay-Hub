@@ -18,9 +18,11 @@ from typing import Any
 try:
     from .stdio_encoding import configure_utf8_stdio as _configure_utf8_stdio
     from . import card_render
+    from .json_write import atomic_write_json
 except ImportError:
     from stdio_encoding import configure_utf8_stdio as _configure_utf8_stdio
     import card_render
+    from json_write import atomic_write_json
 
 
 MODES = {"strict", "standard", "relaxed"}
@@ -87,10 +89,7 @@ def save_policy(codex_home: Path, mode: str) -> dict[str, str]:
     if mode not in MODES:
         raise ValueError(f"权限模式必须是 {', '.join(sorted(MODES))}")
     path = policy_path(codex_home)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps({"version": 1, "mode": mode}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    atomic_write_json(path, {"version": 1, "mode": mode})
     return {"version": "1", "mode": mode}
 
 

@@ -55,7 +55,30 @@ python "$CODEX_HOME/skills/agent-relay/scripts/voice_mode.py" clear
 | `/adaptive-voice expert` | 准确术语、技术细节、可验证依据 |
 | `/adaptive-voice adaptive` | 按已明确同意保存的画像适应表达 |
 | `/adaptive-voice clear` / `reset` | 同 normal |
-| `/adaptive-voice learn` | 说明画像保存规则；不自行收集或写入画像 |
+| `/adaptive-voice learn` | 说明画像进化规则；只记录候选，不直接改画像 |
+| `/adaptive-voice pending` | 列出达到阈值的画像候选和采纳/拒绝命令 |
+
+## 画像进化（候选池）
+
+`adaptive` 模式下，Agent 每轮对话判断一次本轮是否出现值得长期记住的信号。信号只记成**候选**，不进画像；画像只在用户明确同意后由 `accept` 写入。
+
+```bash
+python /path/to/adaptive-voice/scripts/voice_mode.py learn note \
+  --field 表达风格 --proposed "先给结论再说细节" \
+  --evidence "先给结论" --source wording
+python /path/to/adaptive-voice/scripts/voice_mode.py learn pending
+python /path/to/adaptive-voice/scripts/voice_mode.py learn accept <id> [--dry-run] [--agent-id xxx]
+python /path/to/adaptive-voice/scripts/voice_mode.py learn reject <id> [--reason "不要记"]
+python /path/to/adaptive-voice/scripts/voice_mode.py learn clear <id>
+```
+
+- `--evidence` 必填，必须是用户真实说过或发过的原话，不能是推断。
+- 同一 `--field`+`--proposed` 重复出现只累加次数并提高置信度，不产生重复候选。
+- 默认出现 ≥3 次且置信度 ≥0.6 才在 `pending` 中展示（`--min-occurrences` / `--min-confidence` 可调）。
+- 候选存于 `profiles/.candidates.jsonl`，已决候选归档到 `profiles/.candidates-archive.jsonl`，画像文件只在 `accept` 时改动。
+- `--home` 可指定另一份 skill 画像目录（测试或分离安装时用）。
+- 全部为标准库实现，不需要 AgentRelay；AgentRelay 侧的 Web 面板只是可选界面。
+- 不记录密码、token、密钥；不从年龄、性别、职业推断能力或性格。
 
 ## 四种模式
 

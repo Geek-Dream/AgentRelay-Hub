@@ -157,19 +157,18 @@ class RelayEscalationTests(unittest.TestCase):
             emitted, raw = self.emit(state, now=1000)
 
         self.assertTrue(emitted)
-        self.assertTrue(popen.called)
-        self.assertEqual(state["relay_force_state"], "launched")
-        self.assertIn("强制执行已启动", raw)
-        out_file, pid_file = self.tracker.forced_relay_artifacts("problem-1")
-        self.assertEqual(pid_file.read_text(encoding="utf-8"), "4242")
+        self.assertFalse(popen.called, "Hook 不得自动调用外部模型")
+        self.assertEqual(state["relay_force_state"], "handed_to_agent")
+        self.assertNotIn("强制执行已启动", raw)
+        self.assertIn("不会代为调用外部模型", raw)
 
-    def test_force_launches_only_once(self):
+    def test_force_handed_to_agent_only_once(self):
         state = self.make_state(
             retry_count=12,
             relay_signal_count=3,
             relay_last_signal_at=1000 - 900,
             relay_signal_retry_count=8,
-            relay_force_state="launched",
+            relay_force_state="handed_to_agent",
         )
         with patch.object(self.tracker.subprocess, "Popen") as popen:
             with patch.object(self.tracker, "now_ts", return_value=1000):
@@ -232,7 +231,7 @@ class RelayEscalationTests(unittest.TestCase):
         self.assertFalse(conditions["should_trigger"])
         self.assertFalse(conditions["force_due"])
 
-    def test_stop_event_blocks_with_launch_notice(self):
+    def test_stop_event_blocks_with_a_hands_off_notice(self):
         state = self.make_state(
             retry_count=12,
             relay_signal_count=3,
@@ -249,15 +248,17 @@ class RelayEscalationTests(unittest.TestCase):
 
         process = unittest.mock.Mock()
         process.pid = 4343
-        with patch.object(self.tracker.subprocess, "Popen", return_value=process):
+        with patch.object(self.tracker.subprocess, "Popen", return_value=process) as popen:
             emitted, raw = self.emit(state, hook_event_name="Stop", now=1000)
 
         self.assertTrue(emitted)
+        self.assertFalse(popen.called)
         payload = json.loads(raw)
         self.assertEqual(payload["decision"], "block")
-        self.assertIn("强制执行已启动", payload["reason"])
+        self.assertIn("不会代为调用外部模型", payload["reason"])
 
-    def test_force_waits_for_provider_and_notifies_only_once(self):
+    def test_force_hands_off_once_and_stops_asking(self):
+        """Repeated escalation must not nag: one hands-off notice, then quiet."""
         state = self.make_state(
             retry_count=12,
             relay_signal_count=3,
@@ -267,47 +268,81 @@ class RelayEscalationTests(unittest.TestCase):
         with patch.object(self.tracker.subprocess, "Popen") as popen:
             emitted, raw = self.emit(state, now=1000)
             self.assertTrue(emitted)
-            self.assertIn("未配置", raw)
-            self.assertEqual(state["relay_force_state"], "provider_not_configured")
+            self.assertIn("不会代为调用外部模型", raw)
+            self.assertEqual(state["relay_force_state"], "handed_to_agent")
             self.assertFalse(popen.called)
 
             emitted_again, _ = self.emit(state, now=1001)
-            self.assertFalse(emitted_again)
+            self.assertFalse(emitted_again, "交接后不再重复催办")
             self.assertFalse(popen.called)
 
             self.configure_web_provider()
-            script = (
-                self.root / "skills" / "agent-relay" / "scripts" / "agent_relay.py"
-            )
-            script.parent.mkdir(parents=True, exist_ok=True)
-            script.write_text("# fake relay script\n", encoding="utf-8")
-            process = unittest.mock.Mock()
-            process.pid = 4545
-            popen.return_value = process
-            emitted_after_config, raw_after_config = self.emit(state, now=1002)
+            emitted_after_config, _ = self.emit(state, now=1002)
+        self.assertFalse(emitted_after_config)
+        self.assertFalse(popen.called, "配好 Provider 也不得自动外发")
 
-        self.assertTrue(emitted_after_config)
-        self.assertIn("强制执行已启动", raw_after_config)
-        self.assertEqual(state["relay_force_state"], "launched")
-        self.assertTrue(popen.called)
-        command = popen.call_args.args[0]
-        self.assertIn("--provider", command)
-        self.assertIn("deepseek-web", command)
+    def test_force_never_opens_a_browser_regardless_of_beta(self):
+        """Beta opt-in is irrelevant now: the Hook never sends anything out."""
+        for beta in (False, True):
+            with self.subTest(beta=beta):
+                self.configure_web_provider(enable_beta=beta)
+                state = self.make_state(
+                    retry_count=12,
+                    relay_signal_count=3,
+                    relay_last_signal_at=1000 - 300,
+                    relay_signal_retry_count=8,
+                )
+                with patch.object(self.tracker.subprocess, "Popen") as popen:
+                    emitted, raw = self.emit(state, now=1000)
+                self.assertTrue(emitted)
+                self.assertFalse(popen.called)
+                self.assertIn("不会代为调用外部模型", raw)
+                self.assertEqual(state["relay_force_state"], "handed_to_agent")
 
-    def test_force_respects_beta_opt_in(self):
-        self.configure_web_provider(enable_beta=False)
+    def test_forced_relay_config_manager_loads_without_a_preseeded_sys_path(self):
+        """The loader must work on its own, not because another test ran first.
+
+        config_manager imports its siblings by bare name (voice_mode), so
+        loading it as a standalone module only worked when some earlier test
+        had already put ``scripts/`` on sys.path. Running this file alone
+        proved it: every forced-relay test failed before.
+        """
+        import sys
+
+        saved = list(sys.path)
+        try:
+            sys.path[:] = [p for p in sys.path if not p.rstrip("/").endswith("/scripts")]
+            manager = self.tracker.load_forced_relay_config_manager()
+            self.assertIsNotNone(manager, "独立加载 config_manager 失败")
+            manager.save_config({"web_assist": {"enabled": True}}, self.root)
+        finally:
+            sys.path[:] = saved
+        self.assertTrue(manager.config_path(self.root).is_file())
+
+    def test_force_never_sends_the_prompt_to_an_external_model(self):
+        """The third reminder may ask, but must not upload the user's prompt.
+
+        Auto-escalation used to spawn agent_relay.py with the raw prompt as an
+        argument, publishing it without the user or the agent agreeing.
+        """
         state = self.make_state(
             retry_count=12,
             relay_signal_count=3,
             relay_last_signal_at=1000 - 300,
             relay_signal_retry_count=8,
         )
+        self.configure_web_provider()
+        script = self.root / "skills" / "agent-relay" / "scripts" / "agent_relay.py"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("# fake relay script\n", encoding="utf-8")
+
         with patch.object(self.tracker.subprocess, "Popen") as popen:
+            popen.return_value.pid = 4242
             emitted, raw = self.emit(state, now=1000)
-        self.assertTrue(emitted)
-        self.assertIn("Beta 网页测试协助默认关闭", raw)
-        self.assertEqual(state["relay_force_state"], "web_assist_disabled")
-        self.assertFalse(popen.called)
+        self.assertTrue(emitted, "提醒本身仍应发出")
+        self.assertFalse(popen.called, "不得自动调用外部模型")
+        self.assertNotIn("强制执行已启动", raw)
+        self.assertNotEqual(state.get("relay_force_state"), "launched")
 
 
 if __name__ == "__main__":

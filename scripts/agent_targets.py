@@ -199,6 +199,43 @@ def agent_relay_hooks(entries: list) -> list[dict]:
     ]
 
 
+def dedupe_agent_relay_entries(entries: list, command: str, timeout: int) -> tuple[bool, bool]:
+    """Keep one AgentRelay hook per event, normalizing it to `command`.
+
+    Returns ``(seen_owned, changed)``. Unrelated hooks and their entries are
+    preserved; entries left empty because only duplicates were removed are
+    dropped.
+    """
+    merged_entries = []
+    seen_owned = False
+    changed = False
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+            merged_entries.append(entry)
+            continue
+        kept_hooks = []
+        for hook in entry["hooks"]:
+            if not is_agent_relay_hook(hook):
+                kept_hooks.append(hook)
+                continue
+            if seen_owned:
+                changed = True
+                continue
+            seen_owned = True
+            desired = {**hook, "type": "command", "command": command, "timeout": timeout}
+            if desired != hook:
+                changed = True
+            kept_hooks.append(desired)
+        if kept_hooks:
+            merged_entries.append({**entry, "hooks": kept_hooks})
+        elif entry["hooks"]:
+            changed = True
+        else:
+            merged_entries.append(entry)
+    entries[:] = merged_entries
+    return seen_owned, changed
+
+
 def find_agent_relay_hook(entries: list):
     for entry in entries:
         if not isinstance(entry, dict):
@@ -282,8 +319,18 @@ def install_managed_file(source: Path, destination: Path) -> bool:
     return True
 
 
-def _regular_tree_files(root: Path, label: str) -> list[Path]:
-    """Return regular files from a tree while rejecting links and special files."""
+def _regular_tree_files(
+    root: Path,
+    label: str,
+    *,
+    tolerate_symlinks: Iterable[str] = (),
+) -> list[Path]:
+    """Return regular files from a tree while rejecting links and special files.
+
+    ``tolerate_symlinks`` names relative path prefixes that may hold user-owned
+    links (a shared profile, for example). Those entries are left untouched:
+    they are neither followed nor installed, so an upgrade cannot rewrite them.
+    """
 
     if root.is_symlink():
         raise TargetError(f"{label}不能是符号链接：{root}")
@@ -292,10 +339,24 @@ def _regular_tree_files(root: Path, label: str) -> list[Path]:
     if not root.is_dir():
         raise TargetError(f"{label}不是目录：{root}")
 
+    tolerated = tuple(Path(value) for value in tolerate_symlinks)
+
+    def is_tolerated(relative: Path) -> bool:
+        return any(
+            relative == prefix or prefix in relative.parents
+            for prefix in tolerated
+        )
+
     files: list[Path] = []
     for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        tolerated_entry = is_tolerated(relative)
         if path.is_symlink():
+            if tolerated_entry:
+                continue
             raise TargetError(f"{label}包含符号链接：{path}")
+        if tolerated_entry:
+            continue
         if path.is_file():
             files.append(path)
         elif not path.is_dir():
@@ -307,11 +368,14 @@ def install_skill_tree_to(
     source: Path,
     destination: Path,
     extra_files: Path | Iterable[Path] | None = None,
+    *,
+    preserve_paths: Iterable[str] = (),
 ) -> dict[str, int]:
     """Recursively install a Skill tree without following links.
 
     Existing files are backed up before replacement. Extra files keep their own
     basename, which lets catalog installs attach a shared LICENSE to each Skill.
+    ``preserve_paths`` are user-owned subtrees that must keep whatever is on disk.
     """
 
     source = Path(source)
@@ -323,7 +387,9 @@ def install_skill_tree_to(
     if destination.exists() and not destination.is_dir():
         raise TargetError(f"Skill 安装目标不是目录：{destination}")
     if destination.exists():
-        _regular_tree_files(destination, "Skill 安装目标")
+        _regular_tree_files(
+            destination, "Skill 安装目标", tolerate_symlinks=preserve_paths,
+        )
 
     if destination.exists() and destination.resolve() == source.resolve():
         return {"installed": 0, "files": len(source_files)}
@@ -344,8 +410,14 @@ def install_skill_tree_to(
 
     planned: list[tuple[Path, Path]] = []
     seen_destinations: set[Path] = set()
+    preserved = tuple(Path(value) for value in preserve_paths)
     for path in source_files:
         relative = path.relative_to(source)
+        if any(relative == prefix or prefix in relative.parents for prefix in preserved):
+            # Anything already on disk under a preserved prefix wins: a saved
+            # profile or a link to one is never rewritten by an upgrade.
+            if (destination / relative).exists() or (destination / relative).is_symlink():
+                continue
         target_path = destination / relative
         if target_path in seen_destinations:
             raise TargetError(f"Skill 安装计划包含重复文件：{target_path}")
@@ -407,9 +479,12 @@ def replace_skill_tree_to(source: Path, destination: Path) -> dict[str, int]:
             os.replace(destination, backup)
         try:
             os.replace(staging_tree, destination)
-        except OSError:
+        except BaseException:
+            # Any interruption after the old tree was moved away must put it
+            # back; otherwise a failed update deletes the user's Skill.
             if backup is not None and backup.exists() and not destination.exists():
                 os.replace(backup, destination)
+                backup = None
             raise
     finally:
         if staging.exists():
@@ -530,7 +605,9 @@ def install_adaptive_voice_to(target: dict, source: Path) -> dict[str, int]:
         if example.is_file():
             shutil.copyfile(example, agents / example.name)
         (agents / ".gitkeep").touch()
-        result = install_skill_tree_to(staging, destination)
+        result = install_skill_tree_to(
+            staging, destination, preserve_paths=("profiles",),
+        )
         command_dir = target.get("command_dir")
         command_source = destination / "commands" / "adaptive-voice.md"
         if command_dir and command_source.is_file():
@@ -653,9 +730,32 @@ def unregister_agent_relay(target_id: str, target: dict) -> list[str]:
         if directory.is_symlink():
             continue
         if directory.is_dir():
-            backup = directory.with_name(f"{directory.name}.before-agentrelay-uninstall.{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}")
-            os.replace(directory, backup)
-            changes.append(backup)
+            # Preserve encrypted configuration, keys and other user files. Never
+            # move the entire Skill directory merely to remove our registrations.
+            stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+            source = Path(__file__).resolve().parents[1] / "skills" / skill_name
+            owned = {
+                path.relative_to(source) for path in source.rglob("*")
+                if path.is_file() and not path.is_symlink()
+            }
+            for path in sorted(directory.rglob("*"), reverse=True):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                relative = path.relative_to(directory)
+                if relative not in owned:
+                    continue
+                backup = directory.with_name(
+                    f"{directory.name}.before-agentrelay-uninstall.{stamp}"
+                ) / relative
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(path, backup)
+                changes.append(backup)
+            for path in sorted(directory.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+                if path.is_dir() and not path.is_symlink():
+                    try:
+                        path.rmdir()
+                    except OSError:
+                        pass
     return [str(path) for path in changes]
 
 
@@ -682,37 +782,15 @@ def register_claude(settings_path: Path, command: str) -> bool:
         entries = hooks.setdefault(event, [])
         if not isinstance(entries, list):
             raise TargetError(f"{settings_path} 中的 hooks.{event} 必须是 JSON 数组")
-        merged_entries = []
-        seen_owned = False
-        for entry in entries:
-            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
-                merged_entries.append(entry)
-                continue
-            kept_hooks = []
-            for hook in entry["hooks"]:
-                if not is_agent_relay_hook(hook):
-                    kept_hooks.append(hook)
-                    continue
-                if seen_owned:
-                    changed = True
-                    continue
-                seen_owned = True
-                desired = {**hook, "type": "command", "command": command, "timeout": HOOK_TIMEOUT}
-                if desired != hook:
-                    changed = True
-                kept_hooks.append(desired)
-            if kept_hooks:
-                merged_entries.append({**entry, "hooks": kept_hooks})
-            elif entry["hooks"]:
-                changed = True
-            else:
-                merged_entries.append(entry)
+        seen_owned, event_changed = dedupe_agent_relay_entries(
+            entries, command, HOOK_TIMEOUT,
+        )
+        changed = changed or event_changed
         if not seen_owned:
-            merged_entries.append(
+            entries.append(
                 {"hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]}
             )
             changed = True
-        hooks[event] = merged_entries
 
     if not changed:
         return False
@@ -1851,13 +1929,16 @@ def registered_in_config(target_id: str, meta: dict, venv_python: Path, shim_pat
         ]
         if missing:
             return False, f"hooks 缺少事件：{', '.join(missing)}"
+        duplicated = [
+            event for event in events
+            if len(agent_relay_hooks(hooks[event])) > 1
+        ]
+        if duplicated:
+            return (
+                False,
+                f"{meta.get('label', target_id)} Hook 重复注册的事件：{', '.join(duplicated)}",
+            )
         if target_id == "claude":
-            duplicated = [
-                event for event in events
-                if len(agent_relay_hooks(hooks[event])) > 1
-            ]
-            if duplicated:
-                return False, f"Claude Hook 重复注册的事件：{', '.join(duplicated)}"
             invalid = []
             for event in events:
                 hook = find_agent_relay_hook(hooks[event])
@@ -2297,6 +2378,55 @@ def verify_target(
     return checks
 
 
+def audit_agent_hooks(targets: list[str], venv_python: Path, shim_path: Path) -> list[tuple[str, bool, str]]:
+    """Report whether each target's real config has exactly one hook per event."""
+    registry = agent_targets()
+    results = []
+    for target_id in targets:
+        meta = registry.get(target_id)
+        if not meta:
+            results.append((target_id, False, "未知目标"))
+            continue
+        if meta.get("config_path") is None:
+            results.append((target_id, True, "该目标无需 Hook 注册"))
+            continue
+        ok, detail = registered_in_config(target_id, meta, venv_python, shim_path)
+        results.append((meta.get("label", target_id), ok, detail))
+    return results
+
+
+def repair_agent_hooks(targets: list[str], venv_python: Path, shim_path: Path) -> list[str]:
+    """Collapse duplicate AgentRelay hooks in each target's real config.
+
+    Repeated installs left several variants (guarded shim, direct shim, direct
+    main hook) per event, so the same prompt was injected once per variant.
+    Every other hook in the file is preserved.
+    """
+    registry = agent_targets()
+    report = []
+    for target_id in targets:
+        meta = registry.get(target_id)
+        if not meta:
+            report.append(f"{target_id}: 未知目标，跳过")
+            continue
+        config_path = meta.get("config_path")
+        if config_path is None:
+            report.append(f"{target_id}: 该目标无需 Hook 注册")
+            continue
+        path = Path(config_path)
+        if not path.is_file():
+            report.append(f"{target_id}: 配置文件不存在 {path}")
+            continue
+        if target_id == "claude":
+            command = shim_command(venv_python, shim_path, "claude")
+            changed = register_claude(path, command)
+        else:
+            report.append(f"{target_id}: 请用 install.py 合并（hooks.json）")
+            continue
+        report.append(f"{target_id}: {'已收敛为每事件 1 条' if changed else '本来就是 1 条'}")
+    return report
+
+
 def cli_main(argv: list[str]) -> int:
     """供 install.py 通过虚拟环境 Python 调用的子命令入口。"""
     _configure_utf8_stdio()
@@ -2306,7 +2436,28 @@ def cli_main(argv: list[str]) -> int:
         changed = register_hermes_with_yaml(config_path, entries)
         print("changed" if changed else "unchanged")
         return 0
-    print("用法：agent_targets.py register-hermes <config.yaml> <entries-json>", file=sys.stderr)
+    if argv[:1] == ["repair"]:
+        targets = [t.strip() for t in (argv[1] if len(argv) > 1 else "claude").split(",") if t.strip()]
+        venv_python = Path(sys.executable)
+        shim_path = codex_home() / "skills" / "agent-relay" / "scripts" / "agentrelay_hook_shim.py"
+        for line in repair_agent_hooks(targets, venv_python, shim_path):
+            print(line)
+        return 0
+    if argv[:1] == ["check"]:
+        targets = [t.strip() for t in (argv[1] if len(argv) > 1 else "claude,codex").split(",") if t.strip()]
+        venv_python = Path(sys.executable)
+        shim_path = codex_home() / "skills" / "agent-relay" / "scripts" / "agentrelay_hook_shim.py"
+        failing = 0
+        for label, ok, detail in audit_agent_hooks(targets, venv_python, shim_path):
+            print(f"{'OK  ' if ok else 'FAIL'} {label} | {detail}")
+            failing += 0 if ok else 1
+        return 0 if failing == 0 else 1
+    print(
+        "用法：agent_targets.py register-hermes <config.yaml> <entries-json>\n"
+        "      agent_targets.py repair [claude,codex]\n"
+        "      agent_targets.py check [claude,codex]",
+        file=sys.stderr,
+    )
     return 2
 
 

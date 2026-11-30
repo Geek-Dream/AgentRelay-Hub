@@ -13,8 +13,10 @@ from typing import Any, Mapping
 
 try:
     from . import fusion_trace
+    from .json_write import atomic_write_json
 except ImportError:
     import fusion_trace  # type: ignore
+    from json_write import atomic_write_json
 
 
 try:
@@ -64,11 +66,7 @@ def read_state(home: Path, session_id: str) -> dict[str, Any]:
 
 
 def write_state(home: Path, session_id: str, state: dict[str, Any]) -> None:
-    path = session_path(home, session_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    atomic_write_json(session_path(home, session_id), state)
 
 
 def reminder(home: Path, session_id: str, prompt: str, *, stage: str,

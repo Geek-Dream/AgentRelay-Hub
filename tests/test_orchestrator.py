@@ -653,6 +653,21 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.provider, "codex-subagent")
         self.assertEqual(executor.execute("t", "again").failure_reason, "MAX_CALLS_EXCEEDED")
 
+    def test_fallback_reports_an_exception_instead_of_swallowing_it(self):
+        def exploding(task_id, prompt):
+            raise RuntimeError("executor crashed")
+        result = FallbackExecutor(exploding, max_calls=1).execute("t", "research")
+        self.assertTrue(result.fallback_used)
+        self.assertEqual(len(result.risks), 1)
+        self.assertIn("executor crashed", result.risks[0])
+
+    def test_fallback_without_exception_carries_no_risk(self):
+        def unavailable(task_id, prompt):
+            from scripts.orchestrator_core import AgentResult
+            return AgentResult(task_id, "failed", failure_reason="down", provider="external")
+        result = FallbackExecutor(unavailable, max_calls=1).execute("t", "research")
+        self.assertEqual(result.risks, ())
+
     def test_failure_memory_record_is_unverified(self):
         with tempfile.TemporaryDirectory() as directory:
             memory = MemoryStore(Path(directory) / "memory.json")

@@ -14,8 +14,10 @@ from pathlib import Path
 
 try:
     from .stdio_encoding import configure_utf8_stdio as _configure_utf8_stdio
+    from .json_write import atomic_write_json
 except ImportError:
     from stdio_encoding import configure_utf8_stdio as _configure_utf8_stdio
+    from json_write import atomic_write_json
 from typing import Any, Iterable
 
 ENV_CONTRACT = "AGENTRELAY_CHANGE_CONTRACT_JSON"
@@ -476,9 +478,7 @@ def record_reference_evidence(codex_home: Path, session_id: str, evidence: Itera
         contract["unchanged_verified"] = True
     state["change_contract"] = contract
     state.setdefault("task_gate", {})["change_contract"] = contract
-    temporary = state_path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, state_path)
+    atomic_write_json(state_path, state)
     return contract
 
 

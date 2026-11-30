@@ -262,6 +262,26 @@ class ClaudeRegistrationTests(unittest.TestCase):
         ok, detail = targets.registered_in_config("claude", meta, venv, shim)
         self.assertTrue(ok, detail)
 
+    def test_registered_in_config_rejects_duplicate_codex_hooks(self):
+        meta = {"config_path": self.settings, "level": "full", "label": "Codex CLI"}
+        events = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop")
+        self.settings.write_text(json.dumps({
+            "hooks": {
+                event: [
+                    {"hooks": [{"type": "command",
+                                "command": "python /hooks/agent_relay_hook.py"}]},
+                    {"hooks": [{"type": "command",
+                                "command": "python /shim/agentrelay_hook_shim.py"}]},
+                ]
+                for event in events
+            },
+        }), encoding="utf-8")
+
+        ok, detail = targets.registered_in_config("codex", meta, None, None)
+        self.assertFalse(ok)
+        self.assertIn("重复", detail)
+        self.assertIn("Codex CLI", detail)
+
     def test_merge_rejects_invalid_json(self):
         self.settings.write_text("{not json", encoding="utf-8")
         with self.assertRaises(targets.TargetError):
@@ -273,6 +293,77 @@ class ClaudeRegistrationTests(unittest.TestCase):
         for event in targets.CLAUDE_EVENTS:
             self.assertIsNotNone(targets.find_agent_relay_hook(config["hooks"][event]))
         self.assertIn("PreToolUse", config["hooks"])
+
+    def test_audit_reports_duplicates_before_repair_and_clean_after(self):
+        """The check entry point must catch a re-injected duplicate."""
+        self.settings.write_text(json.dumps({
+            "hooks": {
+                event: [
+                    {"hooks": [{"type": "command",
+                                "command": "/py /x/agentrelay_hook_shim.py --target claude"}]},
+                    {"hooks": [{"type": "command",
+                                "command": "/py /codex/hooks/agent_relay_hook.py"}]},
+                ]
+                for event in targets.CLAUDE_EVENTS
+            },
+        }), encoding="utf-8")
+        patched = {"claude": {"config_path": self.settings, "level": "full",
+                              "label": "Claude Code"}}
+        shim = self.tmp / "agentrelay_hook_shim.py"
+
+        with patch.object(targets, "agent_targets", return_value=patched):
+            before = targets.audit_agent_hooks(["claude"], Path("/venv/bin/python"), shim)
+        self.assertFalse(before[0][1], "重复配置必须被查出来")
+        self.assertIn("重复", before[0][2])
+
+        with patch.object(targets, "agent_targets", return_value=patched):
+            targets.repair_agent_hooks(["claude"], Path("/venv/bin/python"), shim)
+            after = targets.audit_agent_hooks(["claude"], Path("/venv/bin/python"), shim)
+        self.assertTrue(after[0][1], after[0][2])
+
+    def test_repair_collapses_the_three_variants_that_running_installs_left(self):
+        """A real host carried guarded shim + direct shim + direct main hook."""
+        self.settings.write_text(json.dumps({
+            "model": "keep-me",
+            "hooks": {
+                event: [
+                    {"hooks": [{"type": "command", "timeout": 15,
+                                "command": "if [ -f /x/agentrelay_hook_shim.py ]; then exec /py /x/agentrelay_hook_shim.py; fi; exit 0"}]},
+                    {"hooks": [{"type": "command", "timeout": 15,
+                                "command": "/py /x/agentrelay_hook_shim.py --target claude"}]},
+                    {"hooks": [{"type": "command", "timeout": 10,
+                                "command": "/py /codex/hooks/agent_relay_hook.py"}]},
+                    {"matcher": "Bash",
+                     "hooks": [{"type": "command", "command": "/orca/hook.sh"}]},
+                ]
+                for event in targets.CLAUDE_EVENTS
+            },
+        }), encoding="utf-8")
+
+        patched = {"claude": {"config_path": self.settings, "level": "full",
+                              "label": "Claude Code"}}
+        with patch.object(targets, "agent_targets", return_value=patched):
+            report = targets.repair_agent_hooks(
+                ["claude"], Path("/venv/bin/python"), self.tmp / "agentrelay_hook_shim.py",
+            )
+
+        self.assertIn("已收敛为每事件 1 条", " ".join(report))
+        config = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(config["model"], "keep-me")
+        for event in targets.CLAUDE_EVENTS:
+            owned = targets.agent_relay_hooks(config["hooks"][event])
+            self.assertEqual(len(owned), 1, event)
+            self.assertEqual(owned[0]["command"], targets.shim_command(
+                Path("/venv/bin/python"), self.tmp / "agentrelay_hook_shim.py", "claude"))
+            self.assertIn("/orca/hook.sh", [
+                h["command"] for e in config["hooks"][event] for h in e.get("hooks", [])
+            ])
+        # Second run must be a no-op, so it is safe to repeat.
+        with patch.object(targets, "agent_targets", return_value=patched):
+            again = targets.repair_agent_hooks(
+                ["claude"], Path("/venv/bin/python"), self.tmp / "agentrelay_hook_shim.py",
+            )
+        self.assertIn("本来就是 1 条", " ".join(again))
 
     def test_registered_in_config_requires_explicit_claude_target(self):
         venv = Path("/venv/bin/python")
@@ -1295,6 +1386,35 @@ class KimiEndToEndTests(unittest.TestCase):
             pending.write_text("{}", encoding="utf-8")
             reason = tracker.delivery_audit_completion_block(session, "测试通过")
         self.assertIn("审计模块不可用", reason)
+
+
+class SkillTreeReplacementTests(unittest.TestCase):
+    def test_interrupted_replace_restores_the_previous_skill_tree(self):
+        tmp = Path(tempfile.mkdtemp(prefix="agentrelay-replace-restore-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        source = tmp / "source" / "docx"
+        source.mkdir(parents=True)
+        (source / "SKILL.md").write_text("new", encoding="utf-8")
+        destination = tmp / "skills" / "docx"
+        destination.mkdir(parents=True)
+        (destination / "SKILL.md").write_text("old", encoding="utf-8")
+
+        real_replace = os.replace
+        calls = {"count": 0}
+
+        def flaky_replace(src, dst):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise KeyboardInterrupt("interrupted")
+            return real_replace(src, dst)
+
+        with patch.object(targets.os, "replace", side_effect=flaky_replace):
+            with self.assertRaises(KeyboardInterrupt):
+                targets.replace_skill_tree_to(source, destination)
+
+        self.assertEqual(
+            (destination / "SKILL.md").read_text(encoding="utf-8"), "old"
+        )
 
 
 if __name__ == "__main__":

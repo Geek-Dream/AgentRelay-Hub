@@ -150,6 +150,8 @@ class HookGateTests(unittest.TestCase):
         self.assertEqual(context["hookEventName"], "UserPromptSubmit")
         self.assertIn("需求卡/确认卡", context["additionalContext"])
         self.assertIn("不得写入", context["additionalContext"])
+        self.assertIn("request_user_input", context["additionalContext"])
+        self.assertIn("(Recommended)", context["additionalContext"])
         system_message = output["systemMessage"]
         self.assertIn("╭─ ◎  「需求确认」", system_message)
         self.assertIn("任务", system_message)
@@ -1335,6 +1337,7 @@ class HookGateTests(unittest.TestCase):
         scripts = self.codex_home / "skills/agent-relay/scripts"
         scripts.mkdir(parents=True)
         shutil.copy2(PROJECT_ROOT / "scripts/stdio_encoding.py", scripts / "stdio_encoding.py")
+        shutil.copy2(PROJECT_ROOT / "scripts/json_write.py", scripts / "json_write.py")
         shutil.copy2(PROJECT_ROOT / "scripts/approval_policy.py", scripts / "approval_policy.py")
         shutil.copy2(PROJECT_ROOT / "scripts/card_render.py", scripts / "card_render.py")
         shutil.copy2(PROJECT_ROOT / "scripts/page_verification.py", scripts / "page_verification.py")
@@ -1814,6 +1817,25 @@ class HookGateTests(unittest.TestCase):
                 session, "已修复并通过测试。"
             )
         self.assertIn("不能声称完成", reason)
+        self.assert_test_isolation(tracker)
+
+    def assert_test_isolation(self, tracker):
+        """A redirected CODEX_DIR must send log writes there, never to the real home.
+
+        The paths used to be bound at import time, so patching only ``CODEX_DIR``
+        still appended test failures into the developer's real event log.
+        """
+        temp_home = Path(self.temporary.name).resolve()
+        with mock.patch.object(tracker, "CODEX_DIR", self.codex_home):
+            written = {
+                "EVENTS_FILE": Path(tracker._events_file()).resolve(),
+                "LOGS_DIR": Path(tracker._tracker_logs_dir()).resolve(),
+            }
+        for name, target in written.items():
+            self.assertTrue(
+                temp_home in target.parents,
+                f"{name} 指向真实目录：{target}",
+            )
 
     def test_pre_write_audit_baseline_error_blocks_required_write(self):
         workspace = self.codex_home / "workspace"
@@ -2128,7 +2150,53 @@ class HookGateTests(unittest.TestCase):
         self.assert_hook_ok(result)
         output = json.loads(result.stdout)
         self.assertIn("additionalContext", output["hookSpecificOutput"])
+        self.assertIn(
+            "原生提问工具 AskUserQuestion",
+            output["hookSpecificOutput"]["additionalContext"],
+        )
+        self.assertIn("multiSelect", output["hookSpecificOutput"]["additionalContext"])
         self.assertIn("systemMessage", output)
+
+    def test_native_question_tool_is_named_per_host(self):
+        cases = {
+            "claude": ("AskUserQuestion", "multiSelect"),
+            "codex": ("request_user_input", "(Recommended)"),
+            "opencode": ("question", "multiple"),
+            "pi": (None, None),
+        }
+        for target, (tool_name, usage_hint) in cases.items():
+            with self.subTest(target=target):
+                self.env["AGENTRELAY_TARGET"] = target
+                session = f"native-question-{target}"
+                result = self.run_hook(self.payload(
+                    session,
+                    "UserPromptSubmit",
+                    prompt="请重构整个项目的前端、后端和数据库，并补充测试和部署文档",
+                ))
+                self.assert_hook_ok(result)
+                context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("需求卡/确认卡", context)
+                if tool_name is None:
+                    self.assertNotIn("原生提问工具", context)
+                    continue
+                self.assertIn(f"原生提问工具 {tool_name}", context)
+                self.assertIn(usage_hint, context)
+                for other in {value[0] for value in cases.values() if value[0]} - {tool_name}:
+                    self.assertNotIn(f"原生提问工具 {other}", context)
+
+    def test_danger_gate_names_native_tool_in_claude(self):
+        self.env["AGENTRELAY_TARGET"] = "claude"
+        target = self.codex_home / "native-danger.txt"
+        target.write_text("keep")
+        result = self.run_hook(self.payload(
+            "native-danger", "PreToolUse", tool_name="exec_command",
+            tool_input={"cmd": f"rm {target}"}, tool_use_id="native-danger",
+        ))
+        self.assert_hook_ok(result)
+        output = json.loads(result.stdout)
+        self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("AskUserQuestion", output["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertTrue(target.exists())
 
     def test_kimi_target_keeps_context_without_visible_card(self):
         self.env["AGENTRELAY_TARGET"] = "kimi"
@@ -2647,6 +2715,29 @@ class HookGateTests(unittest.TestCase):
         self.assertIn("尚未获得用户批准", output["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertTrue(target.exists())
 
+    def test_same_dangerous_operation_shows_only_one_card(self):
+        session_id = "repeat-danger"
+        target = self.codex_home / "repeat-danger.txt"
+        target.write_text("keep")
+        payload = self.payload(
+            session_id, "PreToolUse", tool_name="exec_command",
+            tool_input={"cmd": f"rm {target}"}, tool_use_id="repeat-danger",
+        )
+
+        first = json.loads(self.run_hook(payload).stdout)
+        self.assertEqual(first["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("危险操作确认", first["systemMessage"])
+
+        for _ in range(2):
+            repeated = json.loads(self.run_hook(payload).stdout)
+            self.assertEqual(
+                repeated["hookSpecificOutput"]["permissionDecision"], "deny",
+            )
+            repeated_reason = repeated["hookSpecificOutput"]["permissionDecisionReason"]
+            self.assertIn("同一操作的确认卡已显示", repeated_reason)
+            self.assertNotIn("systemMessage", repeated)
+        self.assertTrue(target.exists())
+
     def test_strict_delete_confirms_then_requires_managed_recycle(self):
         subprocess.run(
             [sys.executable, str(PROJECT_ROOT / "scripts/approval_policy.py"), "set", "strict",
@@ -2750,6 +2841,40 @@ class HookGateTests(unittest.TestCase):
         output = json.loads(result.stdout)
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn("不允许整链一次批准", output["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_chained_delete_denial_offers_a_managed_recycler_command(self):
+        from scripts import approval_policy
+        target = Path(tempfile.mkdtemp(prefix="agentrelay-verify-"))
+        self.addCleanup(shutil.rmtree, target, True)
+        approval_policy.save_policy(self.codex_home, "strict")
+        result = self.run_hook(self.payload(
+            "danger-chain-hint", "PreToolUse", tool_name="exec_command",
+            tool_input={"cmd": f"rm -rf '{target}' && python3 -c 'print(1)'"},
+            tool_use_id="danger-chain-hint",
+        ))
+        output = json.loads(result.stdout)
+        reason = output["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("不允许整链一次批准", reason)
+        self.assertIn("deletion_policy.py", reason)
+        self.assertIn(str(target), reason)
+        self.assertTrue(target.exists(), "提示阶段不得真的删除目标")
+
+    def test_chained_delete_denial_explains_missing_recycler_in_standard(self):
+        target = Path(tempfile.mkdtemp(prefix="agentrelay-verify-"))
+        self.addCleanup(shutil.rmtree, target, True)
+        result = self.run_hook(self.payload(
+            "danger-chain-standard", "PreToolUse", tool_name="exec_command",
+            tool_input={"cmd": f"rm -rf '{target}' && python3 -c 'print(1)'"},
+            tool_use_id="danger-chain-standard",
+        ))
+        output = json.loads(result.stdout)
+        reason = output["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("不允许整链一次批准", reason)
+        self.assertIn("无法为这些目标生成受控回收命令", reason)
+        self.assertIn("不要合并成一条命令", reason)
+        self.assertTrue(target.exists())
 
     def test_wrapped_shell_write_is_blocked_by_task_gate(self):
         session_id = "wrapped-write"

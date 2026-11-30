@@ -98,6 +98,46 @@ class VoiceModeTests(unittest.TestCase):
             "saved preference",
         )
 
+    def test_profile_symlink_does_not_block_upgrade(self):
+        from scripts import agent_targets
+
+        source = self.home / "source" / "adaptive-voice"
+        (source / "references").mkdir(parents=True)
+        (source / "SKILL.md").write_text("# Adaptive Voice", encoding="utf-8")
+        (source / "profiles").mkdir()
+        (source / "profiles" / "default.md").write_text("# Blank", encoding="utf-8")
+        target = {"skill_dir": self.home / "skills" / "adaptive-voice"}
+        shared = self.home / "shared" / "default.md"
+        shared.parent.mkdir(parents=True)
+        shared.write_text("## 称呼\n测试用户\n", encoding="utf-8")
+        (target["skill_dir"] / "profiles").mkdir(parents=True)
+        link = target["skill_dir"] / "profiles" / "default.md"
+        link.symlink_to(shared)
+
+        agent_targets.install_adaptive_voice_to(target, source)
+
+        self.assertTrue(link.is_symlink(), "软链必须保持为软链，不能被写成真实文件")
+        self.assertEqual(link.resolve(), shared.resolve())
+        self.assertEqual(shared.read_text(encoding="utf-8"), "## 称呼\n测试用户\n")
+        self.assertEqual((target["skill_dir"] / "SKILL.md").read_text(), "# Adaptive Voice")
+
+    def test_symlink_outside_profiles_is_still_rejected(self):
+        from scripts import agent_targets
+
+        source = self.home / "source" / "adaptive-voice"
+        (source / "references").mkdir(parents=True)
+        (source / "references" / "modes.md").write_text("# Modes", encoding="utf-8")
+        (source / "SKILL.md").write_text("# Adaptive Voice", encoding="utf-8")
+        (source / "profiles").mkdir()
+        (source / "profiles" / "default.md").write_text("# Blank", encoding="utf-8")
+        target = {"skill_dir": self.home / "skills" / "adaptive-voice"}
+        outside = self.home / "elsewhere.md"
+        outside.write_text("x", encoding="utf-8")
+        (target["skill_dir"] / "references").mkdir(parents=True)
+        (target["skill_dir"] / "references" / "modes.md").symlink_to(outside)
+        with self.assertRaises(agent_targets.TargetError):
+            agent_targets.install_adaptive_voice_to(target, source)
+
     def test_standalone_skill_has_no_agentrelay_dependency(self):
         source = self.home / "adaptive-voice"
         (source / "scripts").mkdir(parents=True)
@@ -228,6 +268,76 @@ class VoiceModeTests(unittest.TestCase):
         self.assertIn("已经保存", result)
         self.assertIn("[Adaptive Voice · expert]", tracker.voice_context(state))
         self.assertNotIn("正常", tracker.voice_context(state))
+
+    # ---------- 画像正文必须由 Hook 读取，不能只提示"去读" ----------
+
+    def _write_profile(self, text, agent_id=""):
+        profiles = self.home / "skills" / "adaptive-voice" / "profiles"
+        target = profiles / "agents" / f"{agent_id}.md" if agent_id else profiles / "default.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        return target
+
+    def test_profile_text_reads_saved_default_profile(self):
+        self._write_profile("## 称呼\n测试用户\n## 表达风格\n先结论后细节\n")
+        text = self.module.profile_text(home=self.home)
+        self.assertIn("测试用户", text)
+        self.assertIn("先结论后细节", text)
+
+    def test_profile_text_prefers_agent_override_then_default(self):
+        self._write_profile("## 称呼\n默认称呼\n")
+        self._write_profile("## 称呼\n专属称呼\n", agent_id="claude")
+        self.assertIn("专属称呼", self.module.profile_text(home=self.home, agent_id="claude"))
+        self.assertIn("默认称呼", self.module.profile_text(home=self.home, agent_id="codex"))
+
+    def test_blank_template_is_not_a_saved_profile(self):
+        self._write_profile(
+            "# Adaptive Voice 默认画像\n\n这是空白模板，**当前没有记录用户画像**。\n"
+        )
+        self.assertEqual(self.module.profile_text(home=self.home), "")
+
+    def test_missing_profile_never_raises(self):
+        self.assertEqual(self.module.profile_text(home=self.home), "")
+
+    def test_adaptive_instruction_carries_profile_body(self):
+        self._write_profile("## 称呼\n测试用户\n")
+        text = self.module.instruction("adaptive", home=self.home)
+        self.assertIn("[Adaptive Voice · adaptive]", text)
+        self.assertIn("测试用户", text)
+
+    def test_non_adaptive_modes_never_carry_profile(self):
+        self._write_profile("## 称呼\n测试用户\n")
+        for mode in ("normal", "eli5", "expert"):
+            self.assertNotIn("测试用户", self.module.instruction(mode, home=self.home))
+
+    def test_real_hook_injects_saved_profile_into_prompt_context(self):
+        self._write_profile("## 称呼\n测试用户\n## 表达风格\n精简清晰\n")
+        self.module.set_mode("adaptive", home=self.home)
+        result = subprocess.run(
+            [sys.executable, str(HOOK)],
+            input=json.dumps({
+                "hook_event_name": "UserPromptSubmit", "session_id": "voice-profile",
+                "prompt": "看一下这个模块", "cwd": str(PROJECT_ROOT),
+            }, ensure_ascii=False), text=True, capture_output=True, env=self.env,
+            timeout=30, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("测试用户", result.stdout)
+        self.assertIn("精简清晰", result.stdout)
+
+    def test_real_hook_without_profile_stays_quiet_and_healthy(self):
+        self.module.set_mode("adaptive", home=self.home)
+        result = subprocess.run(
+            [sys.executable, str(HOOK)],
+            input=json.dumps({
+                "hook_event_name": "UserPromptSubmit", "session_id": "voice-noprofile",
+                "prompt": "看一下这个模块", "cwd": str(PROJECT_ROOT),
+            }, ensure_ascii=False), text=True, capture_output=True, env=self.env,
+            timeout=30, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[Adaptive Voice · adaptive]", result.stdout)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
 
     def test_hook_prefers_checkout_over_stale_installed_module(self):
         installed = self.home / "skills" / "agent-relay" / "scripts"

@@ -14,6 +14,23 @@ from scripts import agent_targets
 
 
 class WindowsCompatibilityTests(unittest.TestCase):
+    def test_default_entry_opens_web_before_host_installation(self):
+        import install
+
+        with patch.object(install, "ensure_web_environment") as prepare, \
+                patch.object(install, "run_web_configurator") as run_web, \
+                patch.object(install.sys.stdin, "isatty", return_value=False), \
+                patch.object(install, "choose_install_targets") as choose, \
+                patch.object(install, "install_files") as install_files, \
+                patch.object(install, "merge_hooks_json") as merge_hooks, \
+                patch.object(install, "print_next_steps"):
+            self.assertEqual(install.main([]), 0)
+        prepare.assert_called_once_with()
+        run_web.assert_called_once_with()
+        choose.assert_not_called()
+        install_files.assert_not_called()
+        merge_hooks.assert_not_called()
+
     def test_browser_interaction_policy_is_installed_cross_platform(self):
         import install
 
@@ -72,6 +89,9 @@ class WindowsCompatibilityTests(unittest.TestCase):
                 {"hooks": [{"command": "user-command"}, {"command": "python agentrelay_hook_shim.py"}]},
                 {"other": True},
             ]}}), encoding="utf-8")
+            (target["skill_dir"] / "config").mkdir()
+            (target["skill_dir"] / "config/agentrelay-config.json.enc").write_bytes(b"encrypted")
+            (target["skill_dir"] / "config/.agentrelay-config.key").write_bytes(b"key")
             agent_targets.install_slash_commands(target, target["skill_dir"])
             self.assertTrue((root / "commands/agent-approval.md").is_file())
             agent_targets.unregister_agent_relay("claude", target)
@@ -79,7 +99,9 @@ class WindowsCompatibilityTests(unittest.TestCase):
             config = json.loads((root / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(config["hooks"]["Stop"][0]["hooks"][0]["command"], "user-command")
             self.assertEqual(config["hooks"]["Stop"][1], {"other": True})
-            self.assertFalse(target["skill_dir"].exists())
+            self.assertTrue(target["skill_dir"].is_dir())
+            self.assertTrue((target["skill_dir"] / "config/.agentrelay-config.key").is_file())
+            self.assertFalse((target["skill_dir"] / "SKILL.md").exists())
     def test_install_selection_uninstalls_deselected_target(self):
         import install
         from unittest.mock import patch
@@ -102,7 +124,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
         config = {}
         save_config = MagicMock()
         with patch.object(install.sys, "stdin", tty), \
-                patch.object(install.sys, "argv", ["install.py"]), \
+                patch.object(install.sys, "argv", ["install.py", "--menu"]), \
                 patch.object(install, "choose_install_targets", return_value=(["claude"], "web")), \
                 patch.object(install, "validate_publish_tree"), \
                 patch.object(install, "check_base_environment"), \
@@ -114,6 +136,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
                 patch.object(install, "apply_target_selection") as apply, \
                 patch.object(install, "_load_local_config", return_value=(config, save_config)), \
                 patch.object(install, "run_web_configurator"), \
+                patch.object(install, "run_chinese_menu"), \
                 patch.object(install, "print_next_steps"):
             self.assertEqual(install.main(None), 0)
         install_files.assert_not_called()
@@ -128,7 +151,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
         tty = MagicMock()
         tty.isatty.return_value = True
         with patch.object(install.sys, "stdin", tty), \
-                patch.object(install.sys, "argv", ["install.py"]), \
+                patch.object(install.sys, "argv", ["install.py", "--menu"]), \
                 patch.object(install, "choose_install_targets", return_value=([], "install")), \
                 patch.object(install, "choose_install_skills", return_value=[]), \
                 patch.object(install, "validate_publish_tree"), \
@@ -141,6 +164,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
                 patch.object(install, "apply_target_selection", return_value=({}, {})) as apply, \
                 patch.object(install, "_load_local_config", return_value=({}, lambda *_: None)), \
                 patch.object(install, "run_web_configurator"), \
+                patch.object(install, "run_chinese_menu"), \
                 patch.object(install, "print_next_steps"):
             self.assertEqual(install.main(None), 0)
         install_files.assert_not_called()
