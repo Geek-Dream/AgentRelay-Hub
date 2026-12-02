@@ -241,7 +241,14 @@ def _leading_command(segment: str) -> tuple[str, list[str], bool]:
             continue
         name = Path(first.strip("\"'")).name.lower()
         if name in BACKGROUND_WRAPPERS:
-            return "", [], True
+            # `nohup`/`setsid` only detach the inner command. Keep unwrapping
+            # so a browser/pointer launch behind them is still recognised
+            # instead of collapsing every detached process into one gate.
+            backgrounded = True
+            words.pop(0)
+            while words and words[0].startswith("-"):
+                words.pop(0)
+            continue
         if name in SHELL_WRAPPERS:
             words.pop(0)
             while words and words[0].startswith("-"):
@@ -377,6 +384,10 @@ def _invokes_browse_script(command: str) -> bool:
     cleaned = _strip_comments(_strip_heredocs(command))
     for segment in _segments(cleaned):
         name, argv, _ = _leading_command(segment)
+        if name in {"python-c", "shell-c"} and argv:
+            if _invokes_browse_script(argv[0]):
+                return True
+            continue
         if name == "browse.py":
             return True
         candidates = [name, *argv]
@@ -397,6 +408,10 @@ def _help_only_browse_invocation(command: str) -> bool:
     cleaned = _strip_comments(_strip_heredocs(command))
     for segment in _segments(cleaned):
         name, argv, _ = _leading_command(segment)
+        if name in {"python-c", "shell-c"} and argv:
+            if _help_only_browse_invocation(argv[0]):
+                return True
+            continue
         if name == "browse.py":
             arguments = argv
         elif name == "python":
@@ -671,22 +686,19 @@ def interaction_request(tool_name: Any, tool_input: Any) -> dict[str, Any] | Non
     if direct and action and action not in POINTER_ACTIONS:
         direct = False
     launch = None if direct or browser else _app_launch(command)
-    background = (
-        False
-        if direct or browser or launch is not None
-        else _background_process(command)
-    )
-    if not direct and not browser and launch is None and not background:
+    # A detached CLI process (dev server, worker, test runner) never touches
+    # the page, the window focus, or the system pointer, so it must not enter
+    # the browser-interaction gate. Only browser automation, window launches,
+    # and direct pointer control require the background/foreground choice.
+    if not direct and not browser and launch is None:
         return None
 
     if direct:
         kind = "direct_pointer"
     elif browser:
         kind = "browser_automation"
-    elif launch is not None:
-        kind = "foreground_window" if launch["affects_user"] else "background_window"
     else:
-        kind = "background_process"
+        kind = "foreground_window" if launch["affects_user"] else "background_window"
     workflow = _workflow_details(tool_name, tool_input)
     described_actions = _described_workflow_actions(tool_name, tool_input)
     interaction_count = (

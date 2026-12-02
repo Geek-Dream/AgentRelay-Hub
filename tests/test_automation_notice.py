@@ -28,9 +28,6 @@ class AutomationClassificationTests(unittest.TestCase):
 
     def test_genuine_automation_is_announced(self):
         rows = {
-            "python app.py &": "background_process",
-            "nohup python server.py > out.log 2>&1 &": "background_process",
-            "setsid python worker.py": "background_process",
             "open -a Slack": "foreground_window",
             "open -a Slack --background": "background_window",
             "python browse.py screenshot https://example.com": "browser_automation",
@@ -43,6 +40,38 @@ class AutomationClassificationTests(unittest.TestCase):
                 self.assertIsNotNone(request, command)
                 self.assertEqual(request["kind"], expected, command)
                 self.assertTrue(request["notice"], command)
+
+    def test_detached_cli_processes_are_not_interaction_gates(self):
+        # A dev server / worker / test runner never touches the page, the
+        # window focus, or the system pointer, so starting it must not pop the
+        # background/foreground card. This is the regression that made every
+        # `nohup ... &` dev restart ask again.
+        commands = [
+            "python app.py &",
+            "nohup python server.py > out.log 2>&1 &",
+            "setsid python worker.py",
+            "nohup npx vite --port 5182 --strictPort > /tmp/vite.log 2>&1 &",
+            "nohup npx playwright test &",
+            "nohup node server.js &",
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIsNone(classify(command), command)
+
+    def test_background_wrappers_do_not_hide_real_browser_work(self):
+        # Stripping nohup/setsid/& must not let a browser, window, or pointer
+        # operation slip through unwrapped.
+        rows = {
+            "nohup python browse.py screenshot https://example.com &": "browser_automation",
+            "setsid python browse.py run steps.json": "browser_automation",
+            "nohup open -a Slack &": "background_window",
+            "setsid cliclick c:1,2": "direct_pointer",
+        }
+        for command, expected in rows.items():
+            with self.subTest(command=command):
+                request = classify(command)
+                self.assertIsNotNone(request, command)
+                self.assertEqual(request["kind"], expected, command)
 
     def test_ordinary_work_is_never_interrupted(self):
         commands = [
@@ -80,10 +109,9 @@ class AutomationClassificationTests(unittest.TestCase):
     def test_shell_wrapper_only_gates_what_the_inner_shell_would_run(self):
         gated = {
             "sh -c 'open -a Slack'": "foreground_window",
-            "bash -c 'python app.py &'": "background_process",
             "bash -lc 'open -g -a Slack'": "background_window",
-            "bash -ec 'python app.py &'": "background_process",
             "bash --login -c 'open -a Slack'": "foreground_window",
+            "bash -c 'python browse.py screenshot https://example.com'": "browser_automation",
         }
         for command, expected in gated.items():
             with self.subTest(command=command):
@@ -117,13 +145,12 @@ class AutomationConsentFlowTests(unittest.TestCase):
         self.state = {"agent_id": "codex"}
 
     def test_first_launch_asks_then_the_same_session_reuses_it(self):
-        request = classify("python app.py &")
-        target = request["target"]
-        self.assertEqual(target, "")
-        # A background process has no program name to remember, so it must
-        # never be silently reused; only named programs qualify.
+        request = classify("open -a Slack")
+        self.assertEqual(request["kind"], "foreground_window")
+        self.assertEqual(request["target"], "Slack")
+        # First launch asks; the approval is scoped to this exact program.
         self.assertTrue(automation_consent.should_ask(
-            self.state, "codex", request["kind"], target,
+            self.state, "codex", request["kind"], request["target"],
             "2026-11-25T10:00:00", "s1",
         ))
 
