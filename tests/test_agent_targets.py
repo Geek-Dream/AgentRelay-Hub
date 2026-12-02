@@ -365,6 +365,40 @@ class ClaudeRegistrationTests(unittest.TestCase):
             )
         self.assertIn("本来就是 1 条", " ".join(again))
 
+    def test_duplicate_hook_check_reports_per_event_counts(self):
+        """The install check must fail loudly when a host keeps duplicates."""
+        self.settings.write_text(json.dumps({
+            "hooks": {
+                event: [
+                    {"hooks": [{"type": "command", "command": "/py /x/agentrelay_hook_shim.py --target claude"}]},
+                    {"hooks": [{"type": "command", "command": "/py /x/agent_relay_hook.py"}]},
+                ]
+                for event in targets.CLAUDE_EVENTS
+            },
+        }), encoding="utf-8")
+
+        ok, detail = targets._duplicate_hook_check(
+            "claude", {"config_path": self.settings},
+        )
+        self.assertFalse(ok)
+        self.assertIn("PreToolUse×2", detail)
+
+        targets.register_claude(
+            self.settings,
+            targets.shim_command(Path("/py"), Path("/x/agentrelay_hook_shim.py"), "claude"),
+        )
+        ok, detail = targets._duplicate_hook_check(
+            "claude", {"config_path": self.settings},
+        )
+        self.assertTrue(ok, detail)
+        self.assertEqual(detail, "每事件 1 条")
+
+    def test_duplicate_hook_check_never_claims_other_hosts_are_verified(self):
+        """Only Claude's JSON is inspected, so say so instead of returning OK."""
+        ok, detail = targets._duplicate_hook_check("codex", {"config_path": Path("/x")})
+        self.assertTrue(ok)
+        self.assertIn("安装流程合并", detail)
+
     def test_registered_in_config_requires_explicit_claude_target(self):
         venv = Path("/venv/bin/python")
         shim = self.tmp / "agentrelay_hook_shim.py"

@@ -2876,6 +2876,53 @@ class HookGateTests(unittest.TestCase):
         self.assertIn("不要合并成一条命令", reason)
         self.assertTrue(target.exists())
 
+    def test_retrying_the_same_chain_shows_the_card_only_once(self):
+        """A chain can never be approved, so a retry must not reopen the card."""
+        target = Path(tempfile.mkdtemp(prefix="agentrelay-verify-"))
+        self.addCleanup(shutil.rmtree, target, True)
+        tool_input = {"cmd": f"rm -rf '{target}' && python3 -c 'print(1)'"}
+
+        first = self.run_hook(self.payload(
+            "danger-chain-repeat", "PreToolUse", tool_name="exec_command",
+            tool_input=tool_input, tool_use_id="danger-chain-repeat-1",
+        ))
+        first_output = json.loads(first.stdout)["hookSpecificOutput"]
+        reason = first_output["permissionDecisionReason"]
+        self.assertEqual(first_output["permissionDecision"], "deny")
+        self.assertNotIn("该提示已显示过", reason)
+
+        second = self.run_hook(self.payload(
+            "danger-chain-repeat", "PreToolUse", tool_name="exec_command",
+            tool_input=tool_input, tool_use_id="danger-chain-repeat-2",
+        ))
+        second_output = json.loads(second.stdout)["hookSpecificOutput"]
+        self.assertEqual(second_output["permissionDecision"], "deny")
+        self.assertIn("该提示已显示过", second_output["permissionDecisionReason"])
+        self.assertTrue(target.exists(), "提示阶段不得真的删除目标")
+
+    def test_chain_rejection_does_not_enter_the_approval_bridge(self):
+        """The key must not land in pending_keys: that would offer approval."""
+        target = Path(tempfile.mkdtemp(prefix="agentrelay-verify-"))
+        self.addCleanup(shutil.rmtree, target, True)
+        prompt = self.run_hook(self.payload(
+            "danger-chain-scope", "UserPromptSubmit",
+            prompt="帮我更新一下这个项目的构建脚本",
+        ))
+        self.assert_hook_ok(prompt)
+        self.run_hook(self.payload(
+            "danger-chain-scope", "PreToolUse", tool_name="exec_command",
+            tool_input={"cmd": f"rm -rf '{target}' && python3 -c 'print(1)'"},
+            tool_use_id="danger-chain-scope-1",
+        ))
+        state = json.loads(
+            (self.codex_home / "agent_relay_tracker" / "sessions"
+             / "danger-chain-scope.json").read_text(encoding="utf-8")
+        )
+        approvals = state.get("tool_approval") or {}
+        self.assertEqual(approvals.get("pending_keys"), [],
+                         "不可审批的整链不得进入待批列表")
+        self.assertEqual(len(approvals.get("notified_keys") or []), 1)
+
     def test_wrapped_shell_write_is_blocked_by_task_gate(self):
         session_id = "wrapped-write"
         prompt = self.run_hook(self.payload(

@@ -2203,6 +2203,14 @@ def verify_target(
         "reason": "缺少注册时重试计数、计时和候选提醒不会运行",
     })
 
+    duplicates_ok, duplicates_detail = _duplicate_hook_check(target_id, meta)
+    checks.append({
+        "name": "Hook 去重",
+        "ok": duplicates_ok,
+        "detail": duplicates_detail,
+        "reason": "同一事件注册多条时，一条提示会被重复注入多次、确认卡会重复弹出",
+    })
+
     session_id = (
         f"agentrelay-verify-{target_id}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
     )
@@ -2376,6 +2384,46 @@ def verify_target(
     except OSError:
         pass
     return checks
+
+
+def _duplicate_hook_check(target_id: str, meta: dict) -> tuple[bool, str]:
+    """Count AgentRelay hooks per event in the target's real config.
+
+    Repeated installs used to leave three variants per event, so one prompt was
+    injected three times and one danger gate opened three cards. Checking on
+    every install keeps that from silently coming back.
+    """
+    if target_id != "claude":
+        # Only Claude's settings.json is readable without the agent-specific
+        # loaders (Hermes needs PyYAML, Kimi/Pi use their own formats). The
+        # repair CLI covers the rest; this check stays honest about its scope.
+        return True, "该目标由安装流程合并（见 agent_targets repair/check）"
+    config_path = meta.get("config_path")
+    if config_path is None:
+        return True, "该目标无需 Hook 注册"
+    path = Path(config_path)
+    if not path.is_file():
+        return False, f"配置文件不存在：{path}"
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"无法读取 {path}：{exc}"
+    hooks = config.get("hooks") if isinstance(config, dict) else None
+    if not isinstance(hooks, dict):
+        return False, f"{path} 缺少 hooks 对象"
+    duplicated = []
+    for event, entries in hooks.items():
+        if not isinstance(entries, list):
+            continue
+        count = sum(
+            1 for entry in entries if isinstance(entry, dict)
+            for hook in (entry.get("hooks") or []) if is_agent_relay_hook(hook)
+        )
+        if count > 1:
+            duplicated.append(f"{event}×{count}")
+    if duplicated:
+        return False, "重复注册：" + "、".join(duplicated)
+    return True, "每事件 1 条"
 
 
 def audit_agent_hooks(targets: list[str], venv_python: Path, shim_path: Path) -> list[tuple[str, bool, str]]:

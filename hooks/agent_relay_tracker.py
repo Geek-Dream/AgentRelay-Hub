@@ -4847,6 +4847,33 @@ def _browser_interaction_gate(state, tool_name, tool_input, session_id):
     )
 
 
+def _record_rejected_tool_call(state, approvals, solution_key, command, session_id):
+    """Remember a rejection that cannot be approved, so a retry is silent.
+
+    A chained delete must never be approved as a whole, so its key does not
+    belong in ``pending_keys`` (that list feeds the approval bridge and would
+    ask the user to approve the very chain we refuse). It gets its own
+    notice-only list instead: the first attempt shows the card and the
+    reasoning, later attempts on the identical command return a short notice
+    that the caller renders without a card.
+    """
+    notices = approvals.get("notified_keys")
+    if not isinstance(notices, list):
+        notices = []
+        approvals["notified_keys"] = notices
+    repeated = solution_key in notices
+    approvals["notified_keys"] = _append_unique(notices, solution_key, 16)
+    if tool_is_shell_safe(command):
+        approvals["pending_commands"] = approvals.get("pending_commands") or {}
+        approvals["pending_commands"][solution_key] = command
+    write_state(state, session_id=session_id)
+    return repeated
+
+
+def tool_is_shell_safe(command):
+    return isinstance(command, str) and bool(command)
+
+
 def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
     """原子检查危险命令和任务门禁，返回是否放行及拒绝原因。"""
 
@@ -4897,6 +4924,18 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
                             f"\n当前 {mode} 模式无法为这些目标生成受控回收命令："
                             "具名证据文件（如 agentrelay-*、*-screenshot.png）或 strict 模式才适用。"
                             "请改为逐个目标单独确认后再执行，不要合并成一条命令。"
+                        )
+                    # Early return used to skip the state write, so every retry
+                    # of the same chain produced another identical card.
+                    repeated = _record_rejected_tool_call(
+                        state, approvals, solution_key, command, session_id,
+                    )
+                    if repeated:
+                        return False, (
+                            "[AgentRelay 安全门禁]\n危险命令与其他命令串联时，不允许整链一次批准。"
+                            "该提示已显示过，不要重复申请。请拆成独立步骤，"
+                            "先确认删除目标并移入回收站，再单独执行下载或验证。"
+                            + next_step
                         )
                     return False, (
                         "[AgentRelay 安全门禁]\n危险命令与其他命令串联时，不允许整链一次批准。"
@@ -9658,10 +9697,17 @@ def handle_hook_event(
             quiet_gate = deny_reason.startswith(
                 ("[AgentRelay 回收站]", "[AgentRelay 工作档]")
             )
+            # A chained delete cannot be approved, so its card is shown once.
+            # Later identical attempts say "already shown" and must stay quiet,
+            # otherwise every retry re-opens the same dialog.
+            notice_only = deny_reason.startswith("[AgentRelay 安全门禁]") and (
+                "该提示已显示过" in deny_reason
+            )
             emit_pre_tool_deny(
                 deny_reason,
                 system_message=None if (
                     quiet_gate
+                    or notice_only
                     or "同一操作的文本申请已显示" in deny_reason
                     or "同一操作的确认卡已显示" in deny_reason
                 ) else render_tool_gate_card(
