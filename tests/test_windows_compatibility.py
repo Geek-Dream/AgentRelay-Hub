@@ -15,7 +15,7 @@ from scripts import agent_targets
 
 class WindowsCompatibilityTests(unittest.TestCase):
     def test_default_entry_opens_web_before_host_installation(self):
-        import install
+        from scripts import installer as install
 
         with patch.object(install, "ensure_web_environment") as prepare, \
                 patch.object(install, "run_web_configurator") as run_web, \
@@ -32,7 +32,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
         merge_hooks.assert_not_called()
 
     def test_browser_interaction_policy_is_installed_cross_platform(self):
-        import install
+        from scripts import installer as install
 
         self.assertIn("browser_interaction_policy.py", install.SCRIPT_FILES)
         self.assertTrue(
@@ -103,7 +103,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
             self.assertTrue((target["skill_dir"] / "config/.agentrelay-config.key").is_file())
             self.assertFalse((target["skill_dir"] / "SKILL.md").exists())
     def test_install_selection_uninstalls_deselected_target(self):
-        import install
+        from scripts import installer as install
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -117,7 +117,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
             self.assertEqual(removed, ["claude"])
             apply.assert_called_once_with(["codex"], [])
     def test_web_choice_never_installs_or_merges_hooks(self):
-        import install
+        from scripts import installer as install
         from unittest.mock import patch, MagicMock
         tty = MagicMock()
         tty.isatty.return_value = True
@@ -146,7 +146,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
         save_config.assert_called_once_with(config, install.CODEX_HOME)
 
     def test_empty_interactive_choice_uninstalls_without_reinstalling(self):
-        import install
+        from scripts import installer as install
         from unittest.mock import patch, MagicMock
         tty = MagicMock()
         tty.isatty.return_value = True
@@ -171,7 +171,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
         merge_hooks.assert_not_called()
         apply.assert_called_once_with([], [])
     def test_checklist_redraws_in_place_and_codex_defaults_only_to_installed(self):
-        import install
+        from scripts import installer as install
         import io
         from unittest.mock import patch
         output = io.StringIO()
@@ -224,7 +224,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
         self.assertIn("相同内容会保留", output.getvalue())
 
     def test_checklist_prefers_saved_targets_over_detected_installation(self):
-        import install
+        from scripts import installer as install
 
         registry = {
             "codex": {"level": "full", "label": "Codex"},

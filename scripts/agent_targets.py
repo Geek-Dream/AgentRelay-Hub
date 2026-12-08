@@ -2,7 +2,7 @@
 """Agent 安装目标：注册 Hook、安装 Skill、安装后验证。
 
 每个目标 Agent 的 Hook 机制不同：
-- codex：$CODEX_HOME/hooks.json（现有流程，在 install.py 中）。
+- codex：$CODEX_HOME/hooks.json（现有流程，在 scripts/installer.py 中）。
 - claude：~/.claude/settings.json 的 hooks 块，stdin/stdout 协议与 Codex 兼容。
 - hermes：~/.hermes/config.yaml 的 hooks 块，stdout 需要 {"context": ...}，由 shim 翻译。
 - pi：~/.pi/agent/extensions/agent-relay.ts，TS 扩展调起 shim 并注入 message。
@@ -2469,14 +2469,14 @@ def repair_agent_hooks(targets: list[str], venv_python: Path, shim_path: Path) -
             command = shim_command(venv_python, shim_path, "claude")
             changed = register_claude(path, command)
         else:
-            report.append(f"{target_id}: 请用 install.py 合并（hooks.json）")
+            report.append(f"{target_id}: 请用配置页或安装器合并（hooks.json）")
             continue
         report.append(f"{target_id}: {'已收敛为每事件 1 条' if changed else '本来就是 1 条'}")
     return report
 
 
 def cli_main(argv: list[str]) -> int:
-    """供 install.py 通过虚拟环境 Python 调用的子命令入口。"""
+    """供安装器通过虚拟环境 Python 调用的子命令入口。"""
     _configure_utf8_stdio()
     if len(argv) >= 3 and argv[0] == "register-hermes":
         config_path = Path(argv[1])

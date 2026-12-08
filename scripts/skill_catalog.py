@@ -1101,6 +1101,16 @@ def catalog_with_installed_skills(
     """Merge installed Skills with the bundled fallback catalog."""
 
     bundled = load_catalog(project_root)
+    roots = (
+        list(skill_roots.values())
+        if isinstance(skill_roots, Mapping)
+        else [Path(root) for root in skill_roots]
+    )
+    linked_targets = {
+        skill_id
+        for skill_id in {*PREFERRED_DEFAULT_SKILL_IDS, *bundled["defaults"]}
+        if any((Path(root).expanduser() / skill_id).is_symlink() for root in roots)
+    }
     installed = discover_installed_skills(skill_roots, project_root=project_root)
     bundled_by_id = {
         str(entry["id"]): entry for entry in bundled.get("skills", [])
@@ -1156,6 +1166,7 @@ def catalog_with_installed_skills(
         if (
             entry is not None
             and skill_id not in defaults
+            and skill_id not in linked_targets
             and skill_is_installable(entry)
         ):
             defaults.append(skill_id)

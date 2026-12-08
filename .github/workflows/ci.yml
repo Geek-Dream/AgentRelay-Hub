@@ -160,7 +160,7 @@ jobs:
 
       - name: Compile Python
         shell: pwsh
-        run: python -m compileall -q hooks scripts tests install.py
+        run: python -m compileall -q hooks scripts tests newInstall.py
 
       - name: Install test dependencies
         shell: pwsh
@@ -172,7 +172,7 @@ jobs:
 
       - name: Verify Windows installer entry point
         shell: pwsh
-        run: python install.py --help
+        run: python -m scripts.installer --help
 
       - name: Run Windows compatibility tests
         shell: pwsh

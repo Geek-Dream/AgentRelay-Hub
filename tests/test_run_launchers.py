@@ -49,7 +49,7 @@ class SharedConfigServerTests(unittest.TestCase):
         self.assertEqual(failures, [])
     def test_shared_config_server_is_part_of_the_install_manifest(self):
         """A launcher entry the installer never copies breaks on a fresh machine."""
-        import install
+        from scripts import installer as install
         for name in ("config_server.py", "config_manager.py", "config_web.py"):
             with self.subTest(name=name):
                 self.assertIn(name, install.SCRIPT_FILES)
@@ -80,7 +80,7 @@ class SharedConfigServerTests(unittest.TestCase):
         self.assertTrue(any("probe broke" in str(c["detail"]) for c in failed))
 
     def test_install_compatibility_entry_delegates_to_shared_server(self):
-        import install
+        from scripts import installer as install
 
         with patch("scripts.config_server.run_web_configurator") as run:
             install.run_web_configurator()
@@ -89,7 +89,7 @@ class SharedConfigServerTests(unittest.TestCase):
     def test_python_launcher_delegates_to_shared_server(self):
         import runpy
 
-        with patch("install.ensure_web_environment") as prepare, \
+        with patch("scripts.installer.ensure_web_environment") as prepare, \
                 patch("scripts.config_server.run_web_configurator") as run:
             runpy.run_path(str(PROJECT_ROOT / "run" / "run.py"), run_name="__main__")
         prepare.assert_called_once_with()
@@ -129,7 +129,7 @@ class SharedConfigServerTests(unittest.TestCase):
                 )
 
     def test_new_api_provider_never_echoes_key_in_http_response(self):
-        import install
+        from scripts import installer as install
         from scripts import config_manager, config_server
 
         with tempfile.TemporaryDirectory() as directory:

@@ -137,7 +137,7 @@ py install.py
 | macOS / Linux shell | `./run/run.sh` |
 | 通用 Python | `python3 run/run.py` |
 
-这些入口从不同 cwd、含空格和中文的路径定位同一服务。旧的高级命令行入口保留；显式 `python3 install.py --menu` 才进入原终端菜单，`--targets`、`--skills` 等非交互参数继续执行原安装路径。
+这些入口从不同 cwd、含空格和中文的路径定位同一服务。旧的高级命令行入口保留；终端菜单仍可通过旧模块入口 `python3 -m scripts.installer --menu` 使用，`--targets`、`--skills` 等非交互参数继续执行原安装路径。
 
 安装器会做这些事：
 

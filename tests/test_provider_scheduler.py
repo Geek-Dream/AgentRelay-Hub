@@ -438,7 +438,7 @@ class SchedulerConfigSurfaceTests(unittest.TestCase):
     def test_installer_includes_new_scheduler_modules(self):
         spec = importlib.util.spec_from_file_location(
             "provider_scheduler_installer",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         installer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(installer)

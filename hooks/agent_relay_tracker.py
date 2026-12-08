@@ -798,6 +798,7 @@ def default_state(session_id=None, agent_id=None):
             "pending_keys": [],
             "approved_keys": [],
             "pending_commands": {},
+            "shown_card_keys": [],
         },
 
         # 浏览器页面交互与直接系统鼠标操作必须逐次授权。pending 保存当前
@@ -3512,6 +3513,7 @@ def approval_controls_snapshot(state, prompt):
                 if isinstance(item, str) and item
             ],
             "pending_commands": dict(approvals.get("pending_commands") or {}),
+            "shown_card_keys": list(approvals.get("shown_card_keys") or []),
         },
     }
 
@@ -3532,6 +3534,7 @@ def restore_approval_controls(state, snapshot):
         "pending_keys": list(approvals.get("pending_keys") or []),
         "approved_keys": list(approvals.get("approved_keys") or []),
         "pending_commands": dict(approvals.get("pending_commands") or {}),
+        "shown_card_keys": list(approvals.get("shown_card_keys") or []),
     }
 
 
@@ -4324,7 +4327,8 @@ def resolve_pending_intent(
             if contract_pending and isinstance(contract, dict):
                 contract["rejected_at"] = iso_now()
                 contract["rejected"] = True
-            approvals["pending_keys"] = []
+        approvals["pending_keys"] = []
+        approvals["shown_card_keys"] = []
 
         resolved_scope = {
             "task": task_pending,
@@ -4870,6 +4874,46 @@ def _record_rejected_tool_call(state, approvals, solution_key, command, session_
     return repeated
 
 
+def _mark_tool_card_shown(state, card_key):
+    """Return True only the first time one blocking card is shown."""
+    approvals = state.get("tool_approval")
+    if not isinstance(approvals, dict):
+        approvals = {}
+        state["tool_approval"] = approvals
+    shown = approvals.get("shown_card_keys")
+    if not isinstance(shown, list):
+        shown = []
+    repeated = card_key in shown
+    approvals["shown_card_keys"] = _append_unique(shown, card_key, 32)
+    return not repeated
+
+
+def _clear_tool_card_shown(state, card_key):
+    """Allow the next identical operation to show a fresh card."""
+    approvals = state.get("tool_approval")
+    if not isinstance(approvals, dict):
+        return
+    shown = approvals.get("shown_card_keys")
+    if not isinstance(shown, list):
+        return
+    approvals["shown_card_keys"] = [
+        item for item in shown
+        if isinstance(item, str) and item != card_key
+    ]
+
+
+def mark_pre_tool_card_shown(session_id, card_key):
+    """Persist one visible PreToolUse card per pending action."""
+    lock = acquire_lock()
+    try:
+        state = read_state(session_id=session_id)
+        first = _mark_tool_card_shown(state, card_key)
+        write_state(state, session_id=session_id)
+        return first
+    finally:
+        release_lock(lock)
+
+
 def tool_is_shell_safe(command):
     return isinstance(command, str) and bool(command)
 
@@ -4996,6 +5040,7 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
                     )
                 approved.remove(solution_key)
                 approvals["approved_keys"] = approved
+                _clear_tool_card_shown(state, "gate:" + solution_key)
                 write_state(state, session_id=session_id)
                 if mode == "strict" and danger_reason == "删除文件或目录" and tool_is_shell(tool_name):
                     try:
@@ -5054,8 +5099,8 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
             gate.get("status") in {"awaiting_confirmation", "rejected"}
             and tool_writes_files(tool_name, tool_input)
         ):
-            write_state(state, session_id=session_id)
             if gate.get("status") == "rejected":
+                write_state(state, session_id=session_id)
                 return False, (
                     "[AgentRelay 任务门禁]\n"
                     "用户已拒绝当前待确认范围，不能继续写入代码或修改文件。\n"
@@ -5074,9 +5119,19 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
                 )
             else:
                 scope_hint += "\n目标外边界：公共组件、兄弟元素和其他模块保持不变；连带影响需重新确认。"
+            card_key = "task:" + str(
+                gate.get("request_sha256") or state.get("problem_id") or "current"
+            )
+            repeated = not _mark_tool_card_shown(state, card_key)
+            write_state(state, session_id=session_id)
             return False, (
                 "[AgentRelay 任务门禁]\n" + scope_hint +
-                "\n确认卡已显示时请勿重复展示；等待用户明确批准，只读检查可以继续。"
+                (
+                    "同一操作的确认卡已显示，等待用户明确批准或拒绝。"
+                    "不要重复展示或重复申请；只读检查可以继续。"
+                    if repeated else
+                    "确认卡已显示时请勿重复展示；等待用户明确批准，只读检查可以继续。"
+                )
             )
         if tool_writes_files(tool_name, tool_input):
             work_profile = gate.get("work_profile")
@@ -9686,7 +9741,17 @@ def handle_hook_event(
         )
         contract_reason = change_contract_block(session_id, data, tool_name, tool_input)
         if contract_reason:
-            emit_pre_tool_deny(contract_reason, system_message=render_tool_gate_card(tool_name, tool_input, contract_reason))
+            card_key = "contract:" + (
+                build_solution_key(tool_name, tool_input) or contract_reason
+            )
+            first = mark_pre_tool_card_shown(session_id, card_key)
+            emit_pre_tool_deny(
+                contract_reason,
+                system_message=(
+                    render_tool_gate_card(tool_name, tool_input, contract_reason)
+                    if first else None
+                ),
+            )
             return read_state(session_id=session_id)
         allowed, deny_reason = evaluate_pre_tool_gate(
             tool_name,
@@ -9703,17 +9768,21 @@ def handle_hook_event(
             notice_only = deny_reason.startswith("[AgentRelay 安全门禁]") and (
                 "该提示已显示过" in deny_reason
             )
+            card_key = build_solution_key(tool_name, tool_input)
+            card_key = "gate:" + card_key if card_key else ""
+            show_card = not (
+                quiet_gate
+                or notice_only
+                or "同一操作的文本申请已显示" in deny_reason
+                or "同一操作的确认卡已显示" in deny_reason
+            )
+            if show_card and card_key:
+                show_card = mark_pre_tool_card_shown(session_id, card_key)
             emit_pre_tool_deny(
                 deny_reason,
-                system_message=None if (
-                    quiet_gate
-                    or notice_only
-                    or "同一操作的文本申请已显示" in deny_reason
-                    or "同一操作的确认卡已显示" in deny_reason
-                ) else render_tool_gate_card(
-                    tool_name,
-                    tool_input,
-                    deny_reason,
+                system_message=(
+                    render_tool_gate_card(tool_name, tool_input, deny_reason)
+                    if show_card else None
                 ),
             )
             return read_state(session_id=session_id)

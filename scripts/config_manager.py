@@ -398,10 +398,12 @@ def load_config(home: Path | None = None) -> dict[str, Any]:
     if "manual_disabled" not in commander:
         commander["manual_disabled"] = False
     # Commander 只使用可执行本地工作的 API 或本地 Provider；网页模型不参与。
-    if (merged["api_providers"] or merged["local_providers"]) and not commander.get("manual_disabled"):
+    # 没有执行模型时只推导默认值为关闭，不覆盖用户刚保存的显式选择。
+    if (
+        (merged["api_providers"] or merged["local_providers"])
+        and not commander.get("manual_disabled")
+    ):
         commander["enabled"] = True
-    if not (merged["api_providers"] or merged["local_providers"]):
-        commander["enabled"] = False
     return merged
 
 
@@ -550,11 +552,11 @@ def save_config(value: Mapping[str, Any], home: Path | None = None) -> Path:
         commander["terminal"] = commander["terminal_path"]
         commander["max_agents"] = max(1, min(5, int(commander.get("max_agents", 5) or 5)))
         commander["manual_disabled"] = bool(commander.get("manual_disabled", False))
-        if normalized.get("api_providers") or normalized.get("local_providers"):
-            if not commander["manual_disabled"]:
-                commander["enabled"] = True
-        else:
-            commander["enabled"] = False
+        if (
+            (normalized.get("api_providers") or normalized.get("local_providers"))
+            and not commander["manual_disabled"]
+        ):
+            commander["enabled"] = True
     payload = json.dumps(normalized, ensure_ascii=False, indent=2).encode("utf-8")
     path = config_path(home)
     _secure_write(path, cipher.encrypt(payload))

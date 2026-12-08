@@ -160,7 +160,7 @@ class VoiceModeTests(unittest.TestCase):
         self.assertFalse((standalone_home / "config").exists())
 
     def test_selected_voice_install_uses_only_bundled_source(self):
-        import install
+        from scripts import installer as install
 
         from scripts import skill_catalog
 
@@ -228,7 +228,7 @@ class VoiceModeTests(unittest.TestCase):
         )
 
     def test_install_wizard_configures_selected_voice(self):
-        import install
+        from scripts import installer as install
 
         for choice, expected in (("2", "eli5"), ("3", "expert"), ("1", "normal")):
             config = {"voice": {"mode": "normal"}}
@@ -415,7 +415,7 @@ class VoiceModeTests(unittest.TestCase):
         self.assertIn("/adaptive-voice", page)
         self.assertIn('value="adaptive"', page)
     def test_real_web_api_saves_and_reads_shared_mode(self):
-        import install
+        from scripts import installer as install
 
         opened = threading.Event()
         location = []

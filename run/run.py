@@ -6,7 +6,7 @@ import sys
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from install import ensure_web_environment
+from scripts.installer import ensure_web_environment
 from scripts.config_server import run_web_configurator
 
 

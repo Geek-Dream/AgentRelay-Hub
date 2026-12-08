@@ -962,7 +962,7 @@ class FusionInstallTests(unittest.TestCase):
         self.assertIn('join(VENV, "Scripts", "python.exe")', content)
 
     def test_installer_manifest_includes_fusion_skill_and_scripts(self):
-        installer = load_module("fusion_install_module", PROJECT_ROOT / "install.py")
+        installer = load_module("fusion_install_module", PROJECT_ROOT / "scripts" / "installer.py")
         self.assertIn("agent_fusion.py", installer.SCRIPT_FILES)
         self.assertIn("fusion_mode.py", installer.SCRIPT_FILES)
         self.assertIn("api_format_router.py", installer.SCRIPT_FILES)
@@ -982,7 +982,7 @@ class FusionInstallTests(unittest.TestCase):
     def test_fusion_installed_scripts_run_outside_the_source_tree(self):
         import shutil
 
-        installer = load_module("fusion_standalone_install", PROJECT_ROOT / "install.py")
+        installer = load_module("fusion_standalone_install", PROJECT_ROOT / "scripts" / "installer.py")
         tmp = Path(tempfile.mkdtemp(prefix="agentrelay-fusion-standalone-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         fusion_scripts = tmp / "skills" / "agent-fusion" / "scripts"

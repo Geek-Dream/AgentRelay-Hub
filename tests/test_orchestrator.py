@@ -965,7 +965,7 @@ class CrossPlatformRuntimeTests(unittest.TestCase):
     def test_commander_terminal_accepts_absolute_file(self):
         installer = load_module(
             "agent_relay_installer_cross_platform",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         with tempfile.TemporaryDirectory() as directory:
             executable = Path(directory) / "codex-custom"
@@ -977,7 +977,7 @@ class CrossPlatformRuntimeTests(unittest.TestCase):
     def test_commander_terminal_resolves_path_command(self):
         installer = load_module(
             "agent_relay_installer_path_command",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         with mock.patch.object(
             installer.shutil,
@@ -992,7 +992,7 @@ class CrossPlatformRuntimeTests(unittest.TestCase):
     def test_windows_local_service_scan_uses_netstat_without_lsof(self):
         installer = load_module(
             "agent_relay_installer_windows_local_scan",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         completed = SimpleNamespace(
             stdout=(
@@ -1026,7 +1026,7 @@ class CrossPlatformRuntimeTests(unittest.TestCase):
     def test_posix_local_service_scan_keeps_lsof(self):
         installer = load_module(
             "agent_relay_installer_posix_local_scan",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         completed = SimpleNamespace(
             stdout=(
@@ -1058,7 +1058,7 @@ class CrossPlatformRuntimeTests(unittest.TestCase):
     def test_windows_local_service_scan_probes_only_loopback(self):
         installer = load_module(
             "agent_relay_installer_windows_local_probe",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         with mock.patch.object(
             installer, "_listening_ports", return_value=["8088", "8088"]
@@ -1092,7 +1092,7 @@ class CrossPlatformRuntimeTests(unittest.TestCase):
     def test_installer_guidance_uses_platform_python_launcher(self):
         installer = load_module(
             "agent_relay_installer_platform_guidance",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         with mock.patch.object(installer.os, "name", "nt"):
             self.assertEqual(installer.installer_command(), "py install.py")
@@ -1104,7 +1104,7 @@ class CrossPlatformRuntimeTests(unittest.TestCase):
 
         installer = load_module(
             "agent_relay_installer_daemon",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         with tempfile.TemporaryDirectory() as directory:
             codex_home = Path(directory) / "Codex Home"
@@ -1142,7 +1142,7 @@ class CrossPlatformRuntimeTests(unittest.TestCase):
     def test_windows_daemon_registration_uses_task_scheduler_xml(self):
         installer = load_module(
             "agent_relay_installer_daemon_registration",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         target = Path(r"C:\Users\Test User\.codex\windows\agentrelay-daemon-task.xml")
         with mock.patch.object(
@@ -1265,7 +1265,7 @@ class CrossPlatformHookTests(unittest.TestCase):
     def setUpClass(cls):
         cls.installer = load_module(
             "agent_relay_installer_hook_commands",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         cls.hook = load_module(
             "agent_relay_hook_cross_platform",
@@ -1308,7 +1308,7 @@ class CrossPlatformHookTests(unittest.TestCase):
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "cp1252"
         result = subprocess.run(
-            [sys.executable, str(PROJECT_ROOT / "install.py"), "--help"],
+            [sys.executable, str(PROJECT_ROOT / "scripts" / "installer.py"), "--help"],
             capture_output=True,
             env=env,
             timeout=30,
@@ -1470,7 +1470,7 @@ class SkillInstallerSourceTests(unittest.TestCase):
     def test_auxiliary_skills_copy_their_own_skill_md(self):
         installer = load_module(
             "agent_relay_installer_skill_sources",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         from scripts import agent_targets
 
@@ -1510,7 +1510,7 @@ class SkillInstallerSourceTests(unittest.TestCase):
     def test_failed_target_verification_is_an_install_error(self):
         installer = load_module(
             "agent_relay_installer_failed_verification",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         from scripts import agent_targets
 
@@ -1539,7 +1539,7 @@ class SkillInstallerSourceTests(unittest.TestCase):
     def test_main_returns_nonzero_for_failed_target_verification(self):
         installer = load_module(
             "agent_relay_installer_main_failed_verification",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         with mock.patch.object(installer, "validate_publish_tree"), \
                 mock.patch.object(installer, "check_base_environment"), \
@@ -1561,7 +1561,7 @@ class SkillInstallerSourceTests(unittest.TestCase):
     def test_claude_target_install_registers_explicit_shim_target(self):
         installer = load_module(
             "agent_relay_installer_claude_target",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         from scripts import agent_targets
 

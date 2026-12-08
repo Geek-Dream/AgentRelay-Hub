@@ -173,7 +173,7 @@ class InstallerCompatibilityTests(unittest.TestCase):
     def test_installer_copies_runtime_helpers_and_registers_utf8_hook(self):
         installer = load_module(
             "agent_relay_installer_subprocess_compat",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         with tempfile.TemporaryDirectory(
             prefix="agentrelay-installer-smoke-"
@@ -240,7 +240,7 @@ class InstallerCompatibilityTests(unittest.TestCase):
     def test_merge_hooks_replaces_stale_claude_shim_with_stable_codex_hook(self):
         installer = load_module(
             "agent_relay_installer_stale_shim",
-            PROJECT_ROOT / "install.py",
+            PROJECT_ROOT / "scripts" / "installer.py",
         )
         with tempfile.TemporaryDirectory(
             prefix="agentrelay-installer-stale-hook-"

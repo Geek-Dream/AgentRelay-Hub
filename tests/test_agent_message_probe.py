@@ -142,7 +142,7 @@ class MessageProbeTests(unittest.TestCase):
 
 class MessageProbeHttpTests(unittest.TestCase):
     def test_config_server_lists_peers_and_returns_correlated_reply_status(self):
-        import install
+        from scripts import installer as install
 
         with tempfile.TemporaryDirectory(prefix="agent-message-probe-http-") as directory:
             home = Path(directory)
@@ -223,7 +223,7 @@ class MessageProbeHttpTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual(failures, [])
     def test_task_http_actions_preserve_related_task_and_skip_semantics(self):
-        import install
+        from scripts import installer as install
 
         with tempfile.TemporaryDirectory(prefix="agent-task-http-") as directory:
             home = Path(directory)

@@ -145,7 +145,10 @@ def run_web_configurator(*, home=None, opener=None) -> None:
     """Run the loopback-only configurator without duplicating persistence logic."""
     home = Path(home).expanduser() if home is not None else config_manager.codex_home()
     opener = opener or webbrowser.open
-    install = importlib.import_module("install")
+    try:
+        install = importlib.import_module("scripts.installer")
+    except ImportError:
+        install = importlib.import_module("installer")
     config = config_manager.load_config(home)
     def save_config(value, target_home):
         config_manager.save_config(value, target_home)

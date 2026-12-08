@@ -460,6 +460,23 @@ class SkillCatalogTests(unittest.TestCase):
         )
         self.assertNotIn("mysql", merged["defaults"])
 
+    def test_defaults_skip_skills_owned_by_an_existing_symlink(self):
+        with tempfile.TemporaryDirectory(prefix="agentrelay-linked-default-") as directory:
+            root = Path(directory)
+            external = root / "external-docx"
+            external.mkdir()
+            (external / "SKILL.md").write_text(
+                "---\nname: DOCX\ndescription: external\n---\n",
+                encoding="utf-8",
+            )
+            (root / "docx").symlink_to(external, target_is_directory=True)
+            merged = catalog_module.catalog_with_installed_skills(
+                PROJECT_ROOT, {"Codex": root}
+            )
+            defaults = catalog_module.selection_from_cli(merged)
+        self.assertNotIn("docx", defaults)
+        self.assertIn("pdf", defaults)
+
     def test_nonofficial_restricted_skills_are_visible_but_not_selectable(self):
         with tempfile.TemporaryDirectory(prefix="agentrelay-restricted-skills-") as directory:
             root = Path(directory)
@@ -638,7 +655,7 @@ class SkillCatalogTests(unittest.TestCase):
 
     def test_publish_tree_rejects_private_skill_directory(self):
         installer = load_module(
-            "skill_catalog_publish_guard", PROJECT_ROOT / "install.py"
+            "skill_catalog_publish_guard", PROJECT_ROOT / "scripts" / "installer.py"
         )
         with tempfile.TemporaryDirectory(prefix="agentrelay-publish-guard-") as directory:
             root = Path(directory)
@@ -651,7 +668,7 @@ class SkillCatalogTests(unittest.TestCase):
 
     def test_publish_tree_allows_managed_skill_directories(self):
         installer = load_module(
-            "skill_catalog_publish_guard_managed", PROJECT_ROOT / "install.py"
+            "skill_catalog_publish_guard_managed", PROJECT_ROOT / "scripts" / "installer.py"
         )
         with tempfile.TemporaryDirectory(prefix="agentrelay-publish-managed-") as directory:
             root = Path(directory)
@@ -1101,14 +1118,14 @@ class SkillInstallTests(unittest.TestCase):
 class InstallerIntegrationTests(unittest.TestCase):
     def test_install_manifest_includes_skill_catalog_runtime(self):
         installer = load_module(
-            "skill_catalog_install_manifest", PROJECT_ROOT / "install.py"
+            "skill_catalog_install_manifest", PROJECT_ROOT / "scripts" / "installer.py"
         )
         self.assertIn("skill_catalog.py", installer.SCRIPT_FILES)
         self.assertIn("browser_interaction_policy.py", installer.SCRIPT_FILES)
 
     def test_terminal_skill_checklist_defaults_to_installable_items(self):
         installer = load_module(
-            "skill_catalog_installer_checklist", PROJECT_ROOT / "install.py"
+            "skill_catalog_installer_checklist", PROJECT_ROOT / "scripts" / "installer.py"
         )
         with tempfile.TemporaryDirectory(prefix="agentrelay-checklist-") as directory:
             root = Path(directory)
@@ -1155,7 +1172,7 @@ class InstallerIntegrationTests(unittest.TestCase):
 
     def test_apply_agent_targets_records_selected_vue_skill_check(self):
         installer = load_module(
-            "skill_catalog_installer", PROJECT_ROOT / "install.py"
+            "skill_catalog_installer", PROJECT_ROOT / "scripts" / "installer.py"
         )
         from scripts import agent_targets as package_targets
 
@@ -1195,7 +1212,7 @@ class InstallerIntegrationTests(unittest.TestCase):
 
     def test_official_download_failure_short_circuits_before_target_changes(self):
         installer = load_module(
-            "skill_catalog_installer_download_failure", PROJECT_ROOT / "install.py"
+            "skill_catalog_installer_download_failure", PROJECT_ROOT / "scripts" / "installer.py"
         )
         catalog = catalog_module.catalog_with_installed_skills(
             PROJECT_ROOT, {"Codex": self.tmp_dir()}
@@ -1222,7 +1239,7 @@ class InstallerIntegrationTests(unittest.TestCase):
 
     def test_official_archive_downloads_once_for_all_selected_skills(self):
         installer = load_module(
-            "skill_catalog_installer_single_download", PROJECT_ROOT / "install.py"
+            "skill_catalog_installer_single_download", PROJECT_ROOT / "scripts" / "installer.py"
         )
         tmp = Path(tempfile.mkdtemp(prefix="agentrelay-single-download-"))
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -1268,7 +1285,7 @@ class InstallerIntegrationTests(unittest.TestCase):
 
     def test_main_accepts_skills_and_no_skills_flags(self):
         installer = load_module(
-            "skill_catalog_installer_cli", PROJECT_ROOT / "install.py"
+            "skill_catalog_installer_cli", PROJECT_ROOT / "scripts" / "installer.py"
         )
         common_patches = (
             patch.object(installer, "validate_publish_tree"),

@@ -118,7 +118,7 @@ def _check_page(page, output: Path, target_selector: str = "", expected: dict[st
             page_verification.wait_for_visual_settle(page)
             page.screenshot(path=str(light), full_page=True)
             screenshots.append(str(light))
-            page.locator('[data-tab="web"]').click()
+            page.locator('.nav [data-tab="web"]').first.click()
             page.locator('#web .head .btn.primary').click()
             page.wait_for_selector("#web-form #f-id", state="visible")
             page.locator("#f-id").fill("demo-web")

@@ -2289,6 +2289,64 @@ class HookGateTests(unittest.TestCase):
         self.assert_hook_ok(allowed)
         self.assertEqual(allowed.stdout, "")
 
+    def test_repeated_write_gate_shows_only_one_card(self):
+        session_id = "repeat-write-card"
+        self.run_hook(self.payload(
+            session_id,
+            "UserPromptSubmit",
+            prompt="完整实现前后端和数据库功能，并补充部署文档",
+        ))
+        patch = self.payload(
+            session_id,
+            "PreToolUse",
+            tool_name="apply_patch",
+            tool_input={"input": "*** Begin Patch"},
+            tool_use_id="repeat-write-1",
+        )
+        first = json.loads(self.run_hook(patch).stdout)
+        self.assertIn("写入确认", first["systemMessage"])
+
+        repeated = json.loads(self.run_hook(patch).stdout)
+        self.assertNotIn("systemMessage", repeated)
+        self.assertEqual(
+            repeated["hookSpecificOutput"]["permissionDecision"], "deny",
+        )
+        self.assertTrue(
+            "同一操作" in repeated["hookSpecificOutput"]["permissionDecisionReason"]
+            or "尚未获得用户批准" in repeated["hookSpecificOutput"]["permissionDecisionReason"]
+        )
+
+    def test_new_write_after_approval_shows_a_fresh_card(self):
+        session_id = "write-approve-then-new"
+        self.run_hook(self.payload(
+            session_id,
+            "UserPromptSubmit",
+            prompt="完整实现前后端和数据库功能，并补充部署文档",
+        ))
+        patch = self.payload(
+            session_id,
+            "PreToolUse",
+            tool_name="apply_patch",
+            tool_input={"input": "*** Begin Patch"},
+            tool_use_id="fresh-write-1",
+        )
+        self.assertIn("systemMessage", json.loads(self.run_hook(patch).stdout))
+
+        candidate = self.run_hook(self.payload(
+            session_id, "UserPromptSubmit", prompt="行吧",
+        ))
+        resolved = self.resolve_intent(session_id, self.semantic_source_hash(candidate))
+        self.assertEqual(resolved.returncode, 0, resolved.stderr)
+        self.run_hook(patch)
+
+        self.run_hook(self.payload(
+            session_id,
+            "UserPromptSubmit",
+            prompt="接下来完整重构前端、后端和数据库，再补一套部署文档",
+        ))
+        next_patch = json.loads(self.run_hook(patch).stdout)
+        self.assertIn("systemMessage", next_patch)
+
     def test_auto_ui_draft_does_not_break_task_approval(self):
         session_id = "approve-auto-ui-draft"
         prompt = self.run_hook(self.payload(
