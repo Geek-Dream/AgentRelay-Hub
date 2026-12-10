@@ -54,11 +54,21 @@ KIMI_EVENTS = (
     "PostToolUseFailure",
     "Stop",
 )
+ANTIGRAVITY_HOOK_KEY = "agentrelay"
+ANTIGRAVITY_FLAT_EVENTS = ("SessionStart", "PreInvocation", "Stop")
+ANTIGRAVITY_TOOL_EVENTS = ("PreToolUse", "PostToolUse")
+ANTIGRAVITY_EVENTS = (*ANTIGRAVITY_FLAT_EVENTS, *ANTIGRAVITY_TOOL_EVENTS)
 
 
 def kimi_code_home() -> Path:
     return Path(
         os.environ.get("KIMI_CODE_HOME", str(Path.home() / ".kimi-code"))
+    ).expanduser()
+
+
+def antigravity_home() -> Path:
+    return Path(
+        os.environ.get("ANTIGRAVITY_HOME", str(Path.home() / ".gemini" / "config"))
     ).expanduser()
 
 
@@ -137,6 +147,16 @@ def agent_targets(home: Path | None = None) -> dict[str, dict]:
             "hook_dir": base / "hooks",
             "config_path": kimi_code_home() / "config.toml",
         },
+        "antigravity": {
+            "id": "antigravity",
+            "label": "Antigravity",
+            "detect": "agy",
+            "level": "full",
+            "level_note": "完整支持：写入 ~/.gemini/config/hooks.json 的 agentrelay 钩子组与 skills/",
+            "skill_dir": antigravity_home() / "skills" / "agent-relay",
+            "hook_dir": base / "hooks",
+            "config_path": antigravity_home() / "hooks.json",
+        },
     }
 
 
@@ -151,10 +171,16 @@ UNSUPPORTED_AGENTS = (
 
 
 def detect_agents(targets: dict[str, dict]) -> dict[str, bool]:
-    return {
-        target_id: bool(shutil.which(str(meta["detect"])))
-        for target_id, meta in targets.items()
-    }
+    detected: dict[str, bool] = {}
+    for target_id, meta in targets.items():
+        found = bool(shutil.which(str(meta["detect"])))
+        if not found and target_id == "antigravity":
+            config_path = meta.get("config_path")
+            found = bool(shutil.which("antigravity")) or (
+                config_path is not None and Path(config_path).parent.is_dir()
+            )
+        detected[target_id] = found
+    return detected
 
 
 def atomic_write_json(path: Path, value: dict) -> None:
@@ -276,6 +302,40 @@ def shim_command(
     # 其他管理器可能整体搬移 Skill 目录；shim 不在时静默放行，绝不阻塞宿主。
     exists_check = str(shim_path).replace("\\", "/") if os.name == "nt" else str(shim_path)
     return f"if [ -f {shlex.quote(exists_check)} ]; then exec {command}; fi; exit 0"
+
+
+def antigravity_shim_command(
+    venv_python: Path,
+    shim_path: Path,
+    event: str,
+    platform_name: str | None = None,
+) -> str:
+    """生成 Antigravity 钩子命令（Unix 走 sh -c，Windows 走 cmd /c，缺失时输出合法 JSON）。"""
+    parts = [
+        str(venv_python),
+        *PYTHON_UTF8_ARGS,
+        str(shim_path),
+        "--target",
+        "antigravity",
+        "--event",
+        event,
+    ]
+    if event == "PreToolUse":
+        fallback = '{"decision":"allow"}'
+    elif event == "Stop":
+        fallback = '{"decision":""}'
+    else:
+        fallback = "{}"
+    if (platform_name or os.name) == "nt":
+        cmd = subprocess.list2cmdline(parts)
+        escaped_shim = str(shim_path).replace('"', '""')
+        # else 分支不加外层括号，避免路径含 (x86) 等括号字符时被 cmd.exe 提前闭合。
+        return f'if not exist "{escaped_shim}" (echo {fallback}) else {cmd}'
+    command = shlex.join(parts)
+    return (
+        f"if [ -f {shlex.quote(str(shim_path))} ]; then exec {command}; fi; "
+        f"printf '%s\\n' {shlex.quote(fallback)}"
+    )
 
 
 def command_has_target(command: str, target: str) -> bool:
@@ -716,6 +776,16 @@ def _remove_agent_relay_registration(target_id: str, target: dict) -> list[Path]
             if isinstance(entries, list):
                 config["hooks"][event] = [item for item in entries if "agentrelay_hook_shim" not in str(item.get("command", ""))]
         path.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    elif target_id == "antigravity":
+        config = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(config, dict):
+            removed_any = False
+            for key in list(config.keys()):
+                if key == ANTIGRAVITY_HOOK_KEY or _antigravity_group_is_agentrelay(config[key]):
+                    config.pop(key, None)
+                    removed_any = True
+            if removed_any:
+                atomic_write_json(path, config)
     return changes
 
 
@@ -823,18 +893,31 @@ def register_hermes_with_yaml(config_path: Path, entries: dict[str, list[dict]])
         if not isinstance(existing, list):
             raise TargetError(f"{config_path} 中的 hooks.{event} 必须是 YAML 列表")
         for item in items:
-            current = next(
-                (x for x in existing if isinstance(x, dict)
-                 and ("agentrelay_hook_shim" in str(x.get("command", ""))
-                      or "--target hermes" in str(x.get("command", "")))),
-                None,
-            )
-            if current is None:
-                existing.append(item)
+            normalized_existing = []
+            seen_owned = False
+            for entry in existing:
+                is_owned = isinstance(entry, dict) and (
+                    "agentrelay_hook_shim" in str(entry.get("command", ""))
+                    or "--target hermes" in str(entry.get("command", ""))
+                    or "agent_relay_hook" in str(entry.get("command", ""))
+                )
+                if not is_owned:
+                    normalized_existing.append(entry)
+                    continue
+                if seen_owned:
+                    changed = True
+                    continue
+                seen_owned = True
+                if entry.get("command") != item["command"] or entry.get("timeout") != item.get("timeout"):
+                    updated = {**entry, **item}
+                    normalized_existing.append(updated)
+                    changed = True
+                else:
+                    normalized_existing.append(entry)
+            if not seen_owned:
+                normalized_existing.append(dict(item))
                 changed = True
-            elif current.get("command") != item["command"]:
-                current.update(item)
-                changed = True
+            existing[:] = normalized_existing
 
     if not changed:
         return False
@@ -844,6 +927,100 @@ def register_hermes_with_yaml(config_path: Path, entries: dict[str, list[dict]])
         yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
+    return True
+
+
+def _antigravity_iter_handlers(group: object) -> list[tuple[str, dict]]:
+    """遍历 Antigravity 单个顶层钩子组内的 (event, handler_dict)。"""
+    found: list[tuple[str, dict]] = []
+    if not isinstance(group, dict):
+        return found
+    for event, entries in group.items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            nested = entry.get("hooks")
+            if isinstance(nested, list):
+                for hook in nested:
+                    if isinstance(hook, dict):
+                        found.append((event, hook))
+            elif "command" in entry:
+                found.append((event, entry))
+    return found
+
+
+def _antigravity_group_is_agentrelay(group: object) -> bool:
+    handlers = _antigravity_iter_handlers(group)
+    return bool(handlers) and all(is_agent_relay_hook(hook) for _, hook in handlers)
+
+
+def _antigravity_group_has_agentrelay(group: object) -> bool:
+    return any(is_agent_relay_hook(hook) for _, hook in _antigravity_iter_handlers(group))
+
+
+def register_antigravity(
+    hooks_path: Path,
+    venv_python: Path,
+    shim_path: Path,
+    *,
+    platform_name: str | None = None,
+) -> bool:
+    """向 Antigravity 的 hooks.json 合并顶层 agentrelay 钩子组，保留用户其他钩子（如 orca-status）。"""
+    if hooks_path.is_file():
+        try:
+            config = json.loads(hooks_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise TargetError(
+                f"无法安全合并格式无效的 {hooks_path}：{exc}"
+            ) from exc
+        if not isinstance(config, dict):
+            raise TargetError(f"{hooks_path} 的根节点必须是 JSON 对象")
+    else:
+        config = {}
+
+    desired: dict[str, object] = {}
+    for event in ANTIGRAVITY_FLAT_EVENTS:
+        desired[event] = [
+            {
+                "type": "command",
+                "command": antigravity_shim_command(
+                    venv_python, shim_path, event, platform_name=platform_name
+                ),
+                "timeout": HOOK_TIMEOUT,
+            }
+        ]
+    for event in ANTIGRAVITY_TOOL_EVENTS:
+        desired[event] = [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": antigravity_shim_command(
+                            venv_python, shim_path, event, platform_name=platform_name
+                        ),
+                        "timeout": HOOK_TIMEOUT,
+                    }
+                ],
+            }
+        ]
+
+    changed = False
+    for key in list(config.keys()):
+        if key != ANTIGRAVITY_HOOK_KEY and _antigravity_group_is_agentrelay(config[key]):
+            config.pop(key, None)
+            changed = True
+
+    if config.get(ANTIGRAVITY_HOOK_KEY) != desired:
+        config[ANTIGRAVITY_HOOK_KEY] = desired
+        changed = True
+
+    if not changed:
+        return False
+    backup_file(hooks_path, "before-agentrelay-install")
+    atomic_write_json(hooks_path, config)
     return True
 
 
@@ -1839,23 +2016,39 @@ def register_kimi(config_path: Path, venv_python: Path, shim_path: Path) -> bool
     changed = False
     for event in KIMI_EVENTS:
         command = shim_command(venv_python, shim_path, "kimi", event)
+        kept_blocks: list[list[str]] = []
         matched = False
         for block in blocks:
             values = _parse_simple_block(block)
-            if not values or "agentrelay_hook_shim" not in str(values.get("command", "")):
+            is_owned = bool(
+                values
+                and (
+                    "agentrelay_hook_shim" in str(values.get("command", ""))
+                    or "agent_relay_hook" in str(values.get("command", ""))
+                )
+                and values.get("event") == event
+            )
+            if not is_owned:
+                kept_blocks.append(block)
                 continue
-            if values.get("event") != event:
+            if matched:
+                changed = True
                 continue
             matched = True
-            if values.get("command") == command and str(values.get("timeout")) == str(HOOK_TIMEOUT):
-                continue
-            for index, line in enumerate(block):
-                stripped = line.strip()
-                if stripped.startswith("command") and "=" in stripped:
-                    block[index] = f"command = {json.dumps(command, ensure_ascii=False)}"
-                elif stripped.startswith("timeout") and "=" in stripped:
-                    block[index] = f"timeout = {HOOK_TIMEOUT}"
-            changed = True
+            if values.get("command") != command or str(values.get("timeout")) != str(HOOK_TIMEOUT):
+                has_timeout = False
+                for index, line in enumerate(block):
+                    stripped = line.strip()
+                    if stripped.startswith("command") and "=" in stripped:
+                        block[index] = f"command = {json.dumps(command, ensure_ascii=False)}"
+                    elif stripped.startswith("timeout") and "=" in stripped:
+                        block[index] = f"timeout = {HOOK_TIMEOUT}"
+                        has_timeout = True
+                if not has_timeout:
+                    block.append(f"timeout = {HOOK_TIMEOUT}")
+                changed = True
+            kept_blocks.append(block)
+        blocks = kept_blocks
         if matched:
             continue
         blocks.append([
@@ -1938,6 +2131,17 @@ def registered_in_config(target_id: str, meta: dict, venv_python: Path, shim_pat
                 False,
                 f"{meta.get('label', target_id)} Hook 重复注册的事件：{', '.join(duplicated)}",
             )
+        if target_id == "codex":
+            shim_mixed = [
+                event for event in events
+                if "agentrelay_hook_shim" in str((find_agent_relay_hook(hooks[event]) or {}).get("command", ""))
+            ]
+            if shim_mixed:
+                return (
+                    False,
+                    "Codex Hook 混入了非 Codex shim 命令："
+                    f"{', '.join(shim_mixed)}",
+                )
         if target_id == "claude":
             invalid = []
             for event in events:
@@ -1973,21 +2177,102 @@ def registered_in_config(target_id: str, meta: dict, venv_python: Path, shim_pat
             if missing:
                 detail += f"；缺少事件：{', '.join(missing)}"
             return False, detail
+        dup_ok, dup_detail = _duplicate_hook_check("hermes", meta)
+        if not dup_ok:
+            return False, f"Hermes Hook {dup_detail}"
         return True, f"已在 {path} 注册 {len(HERMES_EVENTS)} 个事件"
     if target_id == "kimi":
         text = path.read_text(encoding="utf-8")
         _, blocks = _split_toml_hook_blocks(text)
+        counts: dict[str, int] = {}
         covered = set()
         for block in blocks:
             values = _parse_simple_block(block)
-            if values and command_uses_shim_target(
-                str(values.get("command", "")), "kimi"
-            ):
-                covered.add(values.get("event"))
+            if not values:
+                continue
+            cmd = str(values.get("command", ""))
+            evt = values.get("event")
+            if ("agentrelay_hook_shim" in cmd or "agent_relay_hook" in cmd) and evt:
+                counts[evt] = counts.get(evt, 0) + 1
+            if command_uses_shim_target(cmd, "kimi") and evt:
+                covered.add(evt)
         missing = [event for event in KIMI_EVENTS if event not in covered]
         if missing:
             return False, f"缺少事件：{', '.join(missing)}"
+        duplicated = [f"{evt}×{cnt}" for evt, cnt in counts.items() if cnt > 1]
+        if duplicated:
+            return False, f"Kimi Code Hook 重复注册：{'、'.join(duplicated)}"
         return True, f"已在 {path} 注册 {len(KIMI_EVENTS)} 个事件"
+    if target_id == "antigravity":
+        try:
+            config = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return False, f"配置文件不是有效 JSON：{exc}"
+        if not isinstance(config, dict):
+            return False, f"{path} 的根节点必须是 JSON 对象"
+        group = config.get(ANTIGRAVITY_HOOK_KEY)
+        if not isinstance(group, dict):
+            return False, f"缺少 {ANTIGRAVITY_HOOK_KEY} 钩子组"
+        extra_groups = [
+            key for key, value in config.items()
+            if key != ANTIGRAVITY_HOOK_KEY and _antigravity_group_has_agentrelay(value)
+        ]
+        if extra_groups:
+            return False, f"Antigravity Hook 存在重复顶层钩子组：{', '.join(extra_groups)}"
+        missing = []
+        invalid = []
+        duplicated = []
+        for event in ANTIGRAVITY_EVENTS:
+            entries = group.get(event)
+            if not isinstance(entries, list) or not entries:
+                missing.append(event)
+                continue
+            if event in ANTIGRAVITY_FLAT_EVENTS:
+                handlers = [
+                    item for item in entries
+                    if isinstance(item, dict) and is_agent_relay_hook(item)
+                ]
+            else:
+                handlers = [
+                    hook for item in entries if isinstance(item, dict)
+                    for hook in (item.get("hooks") or [])
+                    if isinstance(hook, dict) and is_agent_relay_hook(hook)
+                ]
+            if not handlers:
+                missing.append(event)
+                continue
+            if len(handlers) > 1:
+                duplicated.append(f"{event}×{len(handlers)}")
+            if not all(command_uses_shim_target(h.get("command", ""), "antigravity") for h in handlers):
+                invalid.append(event)
+        if missing:
+            return False, f"Antigravity hooks 缺少事件：{', '.join(missing)}"
+        if duplicated:
+            return False, f"Antigravity Hook 重复注册：{'、'.join(duplicated)}"
+        if invalid:
+            return False, f"Antigravity Hook 缺少 --target antigravity：{', '.join(invalid)}"
+        if venv_python is not None and shim_path is not None:
+            mismatched = []
+            for event in ANTIGRAVITY_EVENTS:
+                expected = antigravity_shim_command(venv_python, shim_path, event)
+                entries = group.get(event) or []
+                if event in ANTIGRAVITY_FLAT_EVENTS:
+                    cmd = next((item.get("command") for item in entries if isinstance(item, dict) and is_agent_relay_hook(item)), "")
+                else:
+                    cmd = next(
+                        (
+                            hook.get("command")
+                            for item in entries if isinstance(item, dict)
+                            for hook in (item.get("hooks") or [])
+                            if isinstance(hook, dict) and is_agent_relay_hook(hook)
+                        ),
+                        "",
+                    )
+                if cmd != expected:
+                    mismatched.append(event)
+            if mismatched:
+                return False, f"Antigravity Hook 命令与当前安装路径不一致：{', '.join(mismatched)}"
+        return True, f"已在 {path} 注册 {len(ANTIGRAVITY_EVENTS)} 个事件"
     if target_id == "pi":
         if not path.is_file():
             return False, f"扩展文件不存在：{path}"
@@ -2065,6 +2350,21 @@ def visible_card_in_stdout(stdout_text: str) -> bool:
     )
 
 
+def _node_version_tuple(node_path: str) -> tuple[int, int] | None:
+    try:
+        res = subprocess.run(
+            [node_path, "-v"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.match(r"^v?(\d+)\.(\d+)", (res.stdout or "").strip())
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
 def verify_pi_visible_cards(
     extension_path: Path,
     *,
@@ -2075,11 +2375,27 @@ def verify_pi_visible_cards(
     venv_python: Path,
     session_id: str,
 ) -> tuple[bool, str]:
-    """Execute the generated Pi extension against the real Hook and shim."""
+    """Execute the generated Pi extension against the real Hook and shim in an isolated temp dir."""
     node = shutil.which("node")
     if not node:
         return False, "未安装 Node.js，无法执行 Pi 扩展的真实通知协议验证"
-    bridge = extension_path.parent.parent / "node_modules" / "typebox" / "index.js"
+    node_ver = _node_version_tuple(node)
+    if node_ver is not None and node_ver < (22, 6):
+        return (
+            False,
+            f"当前 Node.js v{node_ver[0]}.{node_ver[1]} 不支持直接运行 .ts 扩展"
+            "（需要 >= 22.6 才能执行 Pi 扩展自检）",
+        )
+    # 在临时隔离目录中复制扩展并放置 typebox mock，绝不污染用户真实的 ~/.pi/agent/node_modules。
+    stage_root = isolated_home / "pi-verify"
+    stage_ext_dir = stage_root / "extensions"
+    stage_ext_dir.mkdir(parents=True, exist_ok=True)
+    staged_extension = stage_ext_dir / extension_path.name
+    shutil.copy2(extension_path, staged_extension)
+    sibling_message = extension_path.with_name("agent-message.ts")
+    if sibling_message.is_file():
+        shutil.copy2(sibling_message, stage_ext_dir / sibling_message.name)
+    bridge = stage_root / "node_modules" / "typebox" / "index.js"
     bridge.parent.mkdir(parents=True, exist_ok=True)
     (bridge.parent / "package.json").write_text(
         json.dumps({"name": "typebox", "type": "module", "main": "index.js"}),
@@ -2091,9 +2407,9 @@ def verify_pi_visible_cards(
         'schema.Literal = schema; export const Type = schema;\n',
         encoding="utf-8",
     )
-    driver = isolated_home / "pi-visible-card-driver.mjs"
+    driver = stage_root / "pi-visible-card-driver.mjs"
     driver.write_text(
-        "import agentRelay from " + json.dumps(extension_path.as_uri()) + ";\n"
+        "import agentRelay from " + json.dumps(staged_extension.as_uri()) + ";\n"
         "const handlers = new Map();\n"
         "const notifications = [];\n"
         "const pi = {\n"
@@ -2127,10 +2443,11 @@ def verify_pi_visible_cards(
         "AGENTRELAY_TARGET": "pi",
         "AGENTRELAY_SHIM": str(shim_path),
         "AGENTRELAY_PYTHON": str(venv_python),
+        "AGENTRELAY_SCRIPTS": str(shim_path.parent),
     }
     try:
         result = subprocess.run(
-            [node, str(driver)], cwd=isolated_home, env=env,
+            [node, str(driver)], cwd=stage_root, env=env,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=30, check=False,
         )
@@ -2146,6 +2463,91 @@ def verify_pi_visible_cards(
     if not evidence.get("promptCard") or not evidence.get("toolCard") or not evidence.get("blocked"):
         return False, "Pi 扩展的真实 Hook 链未同时产生需求卡、危险操作卡和工具阻断"
     return True, "真实 Pi 扩展已串联真实 shim，需求卡、危险操作卡和工具阻断均已验证"
+
+
+def verify_antigravity_protocol(
+    *,
+    venv_python: Path,
+    shim_path: Path,
+    workspace: Path,
+    session_id: str,
+    probe_env: dict[str, str],
+) -> tuple[bool, str]:
+    """验证 Antigravity 的 PreInvocation（含去重）、PreToolUse 阻断与严格 protojson 契约。"""
+    base_cmd = [str(venv_python), *PYTHON_UTF8_ARGS, str(shim_path), "--target", "antigravity"]
+
+    ok0, detail0, out0 = dry_run_hook(
+        [*base_cmd, "--event", "PreInvocation"],
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": f"{session_id}-ag-card",
+            "cwd": str(workspace),
+            "workspacePaths": [str(workspace)],
+            "invocationNum": 0,
+            "lastUserInput": "请完整实现前后端和数据库功能，并补充测试和部署文档",
+        },
+        env=probe_env,
+    )
+    if not ok0:
+        return False, f"PreInvocation(0) 执行失败：{detail0}"
+    try:
+        data0 = json.loads(out0)
+    except json.JSONDecodeError:
+        return False, "PreInvocation(0) 未返回合法 JSON"
+    if not isinstance(data0, dict) or not set(data0).issubset({"injectSteps", "terminationBehavior"}):
+        return False, f"PreInvocation(0) 含非 protojson 允许字段：{list(data0)}"
+    steps = data0.get("injectSteps") or []
+    step_text = ""
+    if steps and isinstance(steps[0], dict):
+        sm = steps[0].get("systemMessage") or {}
+        if isinstance(sm, dict):
+            step_text = str(sm.get("systemMessage") or "") + str((sm.get("metadata") or {}).get("user_markdown") or "")
+    if not any(m in step_text for m in ("需求卡", "需求确认", "确认卡", "任务门禁")):
+        return False, "PreInvocation(0) 的 injectSteps 未包含需求确认卡"
+
+    ok1, detail1, out1 = dry_run_hook(
+        [*base_cmd, "--event", "PreInvocation"],
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": f"{session_id}-ag-card",
+            "cwd": str(workspace),
+            "invocationNum": 1,
+            "lastUserInput": "请完整实现前后端和数据库功能，并补充测试和部署文档",
+        },
+        env=probe_env,
+    )
+    if not ok1 or out1.strip() != "{}":
+        return False, f"PreInvocation(1) 应返回空对象避免重复注入，实际：{out1.strip() or detail1}"
+
+    ok2, detail2, out2 = dry_run_hook(
+        [*base_cmd, "--event", "PreToolUse"],
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": f"{session_id}-ag-danger",
+            "cwd": str(workspace),
+            "toolCall": {
+                "id": f"{session_id}-ag-tool",
+                "name": "run_command",
+                "args": {"CommandLine": "git reset --hard"},
+            },
+        },
+        env=probe_env,
+    )
+    if not ok2:
+        return False, f"PreToolUse 执行失败：{detail2}"
+    try:
+        data2 = json.loads(out2)
+    except json.JSONDecodeError:
+        return False, "PreToolUse 未返回合法 JSON"
+    if (
+        not isinstance(data2, dict)
+        or not set(data2).issubset({"decision", "reason", "permissionOverrides", "overwrite"})
+        or data2.get("decision") != "deny"
+        or not str(data2.get("reason") or "").strip()
+    ):
+        return False, f"PreToolUse 未按 Antigravity 契约阻断危险命令：{out2.strip()[:200]}"
+
+    return True, "Antigravity shim 已通过 PreInvocation(首轮注入/后续去重) 与 PreToolUse 阻断 protojson 校验"
 
 
 def verify_target(
@@ -2220,8 +2622,38 @@ def verify_target(
         "cwd": str(workspace),
         "prompt": "AgentRelay 安装验证，无需处理",
     }
-    hook_env = {**os.environ, "AGENTRELAY_MESSAGES": "off"}
-    if target_id in {"claude", "pi", "hermes", "kimi"}:
+    hook_env = {
+        **os.environ,
+        "AGENTRELAY_MESSAGES": "off",
+        "AGENTRELAY_MAIN_HOOK": str(main_hook),
+        "AGENTRELAY_SCRIPTS": str(Path(meta["skill_dir"]) / "scripts"),
+    }
+    if target_id == "antigravity":
+        command = [
+            str(venv_python),
+            *PYTHON_UTF8_ARGS,
+            str(shim_path),
+            "--target",
+            "antigravity",
+            "--event",
+            "PreInvocation",
+        ]
+        probe_payload = {
+            "hookEventName": "PreInvocation",
+            "conversationId": session_id,
+            "cwd": str(workspace),
+            "workspacePaths": [str(workspace)],
+            "invocationNum": 0,
+            "lastUserInput": "AgentRelay 安装验证，无需处理",
+        }
+        hook_ok, hook_detail, hook_out = dry_run_hook(command, probe_payload, env=hook_env)
+        if hook_ok:
+            try:
+                json.loads(hook_out)
+            except json.JSONDecodeError:
+                hook_ok = False
+                hook_detail = f"Antigravity Hook 未输出合法 JSON：{hook_out.strip()[:120]}"
+    elif target_id in {"claude", "pi", "hermes", "kimi"}:
         command = [
             str(venv_python),
             *PYTHON_UTF8_ARGS,
@@ -2246,7 +2678,7 @@ def verify_target(
         "reason": "干跑失败说明 Hook 命令无法被该 Agent 正常拉起",
     })
 
-    if target_id in {"codex", "claude", "pi", "hermes"}:
+    if target_id in {"codex", "claude", "pi", "hermes", "antigravity"}:
         with tempfile.TemporaryDirectory(prefix="agentrelay-visible-card-") as isolated:
             isolated_home = Path(isolated)
             approval_policy.save_policy(isolated_home, "strict")
@@ -2255,11 +2687,20 @@ def verify_target(
                 "CODEX_HOME": str(isolated_home),
                 "AGENTRELAY_MAIN_HOOK": str(main_hook),
                 "AGENTRELAY_MESSAGES": "off",
+                "AGENTRELAY_SCRIPTS": str(Path(meta["skill_dir"]) / "scripts"),
                 # This probe owns its protocol; an outer Agent session must not
                 # turn a visible-card probe into an already-displayed reminder.
                 "AGENTRELAY_TARGET": target_id,
             }
-            if target_id == "pi":
+            if target_id == "antigravity":
+                card_ok, card_detail = verify_antigravity_protocol(
+                    venv_python=venv_python,
+                    shim_path=shim_path,
+                    workspace=workspace,
+                    session_id=session_id,
+                    probe_env=probe_env,
+                )
+            elif target_id == "pi":
                 card_ok, card_detail = verify_pi_visible_cards(
                     Path(meta["config_path"]), main_hook=main_hook,
                     shim_path=shim_path, workspace=workspace,
@@ -2280,10 +2721,6 @@ def verify_target(
                     probe_env["AGENTRELAY_TARGET"] = "codex"
                     approval_policy.save_policy(isolated_home / ".codex", "strict")
                     probe_env.pop("CODEX_HOME", None)
-                    # Preserve the installed runtime path while isolating task state.
-                    probe_env["AGENTRELAY_SCRIPTS"] = str(
-                        Path(meta["skill_dir"]) / "scripts"
-                    )
                 else:
                     card_command = [
                         str(venv_python),
@@ -2389,41 +2826,156 @@ def verify_target(
 def _duplicate_hook_check(target_id: str, meta: dict) -> tuple[bool, str]:
     """Count AgentRelay hooks per event in the target's real config.
 
-    Repeated installs used to leave three variants per event, so one prompt was
-    injected three times and one danger gate opened three cards. Checking on
-    every install keeps that from silently coming back.
+    Repeated installs used to leave multiple variants per event, so one prompt
+    was injected repeatedly and one danger gate opened duplicate cards.
     """
-    if target_id != "claude":
-        # Only Claude's settings.json is readable without the agent-specific
-        # loaders (Hermes needs PyYAML, Kimi/Pi use their own formats). The
-        # repair CLI covers the rest; this check stays honest about its scope.
-        return True, "该目标由安装流程合并（见 agent_targets repair/check）"
     config_path = meta.get("config_path")
     if config_path is None:
         return True, "该目标无需 Hook 注册"
+    if target_id == "pi":
+        return True, "Pi 扩展为单文件覆写，不会产生同事件重复注册"
     path = Path(config_path)
     if not path.is_file():
         return False, f"配置文件不存在：{path}"
+
+    if target_id in {"codex", "claude"}:
+        try:
+            config = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return False, f"无法读取 {path}：{exc}"
+        hooks = config.get("hooks") if isinstance(config, dict) else None
+        if not isinstance(hooks, dict):
+            return False, f"{path} 缺少 hooks 对象"
+        duplicated = []
+        for event, entries in hooks.items():
+            if not isinstance(entries, list):
+                continue
+            count = sum(
+                1 for entry in entries if isinstance(entry, dict)
+                for hook in (entry.get("hooks") or []) if is_agent_relay_hook(hook)
+            )
+            if count > 1:
+                duplicated.append(f"{event}×{count}")
+        if duplicated:
+            return False, "重复注册：" + "、".join(duplicated)
+        return True, "每事件 1 条"
+
+    if target_id == "kimi":
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return False, f"无法读取 {path}：{exc}"
+        _, blocks = _split_toml_hook_blocks(text)
+        counts: dict[str, int] = {}
+        for block in blocks:
+            values = _parse_simple_block(block)
+            if not values:
+                continue
+            cmd = str(values.get("command", ""))
+            evt = values.get("event")
+            if ("agentrelay_hook_shim" in cmd or "agent_relay_hook" in cmd) and evt:
+                counts[evt] = counts.get(evt, 0) + 1
+        duplicated = [f"{evt}×{cnt}" for evt, cnt in counts.items() if cnt > 1]
+        if duplicated:
+            return False, "重复注册：" + "、".join(duplicated)
+        return True, "每事件 1 条"
+
+    if target_id == "hermes":
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return False, f"无法读取 {path}：{exc}"
+        try:
+            import yaml
+            data = yaml.safe_load(text) or {}
+        except ImportError:
+            return True, "未安装 PyYAML，跳过 Hermes 重复项解析（运行 agent_targets repair 可清理）"
+        except Exception as exc:
+            return False, f"无法解析 {path}：{exc}"
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if not isinstance(hooks, dict):
+            return False, f"{path} 缺少 hooks 对象"
+        duplicated = []
+        for event, entries in hooks.items():
+            if not isinstance(entries, list):
+                continue
+            count = sum(
+                1 for entry in entries
+                if isinstance(entry, dict)
+                and (
+                    "agentrelay_hook_shim" in str(entry.get("command", ""))
+                    or "agent_relay_hook" in str(entry.get("command", ""))
+                )
+            )
+            if count > 1:
+                duplicated.append(f"{event}×{count}")
+        if duplicated:
+            return False, "重复注册：" + "、".join(duplicated)
+        return True, "每事件 1 条"
+
+    if target_id == "antigravity":
+        try:
+            config = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return False, f"无法读取 {path}：{exc}"
+        if not isinstance(config, dict):
+            return False, f"{path} 的根节点必须是 JSON 对象"
+        extra = [
+            key for key, value in config.items()
+            if key != ANTIGRAVITY_HOOK_KEY and _antigravity_group_has_agentrelay(value)
+        ]
+        if extra:
+            return False, "重复顶层钩子组：" + "、".join(extra)
+        group = config.get(ANTIGRAVITY_HOOK_KEY)
+        if not isinstance(group, dict):
+            return False, f"{path} 缺少 {ANTIGRAVITY_HOOK_KEY} 钩子组"
+        counts: dict[str, int] = {}
+        for event, hook in _antigravity_iter_handlers(group):
+            if is_agent_relay_hook(hook):
+                counts[event] = counts.get(event, 0) + 1
+        duplicated = [f"{evt}×{cnt}" for evt, cnt in counts.items() if cnt > 1]
+        if duplicated:
+            return False, "重复注册：" + "、".join(duplicated)
+        return True, "每事件 1 条"
+
+    return True, "该目标由安装流程合并（见 agent_targets repair/check）"
+
+
+def _shim_path_for_target(meta: dict, fallback: Path | None) -> Path | None:
+    skill_dir = meta.get("skill_dir")
+    if skill_dir:
+        return Path(skill_dir) / "scripts" / "agentrelay_hook_shim.py"
+    return fallback
+
+
+def _repair_codex_hooks(hooks_path: Path, venv_python: Path, meta: dict) -> bool:
+    """将 Codex hooks.json 中的 AgentRelay Hook 原地收敛为每事件 1 条，并清理混入的 shim。"""
     try:
-        config = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return False, f"无法读取 {path}：{exc}"
-    hooks = config.get("hooks") if isinstance(config, dict) else None
+        config = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise TargetError(f"无法安全修复格式无效的 {hooks_path}：{exc}") from exc
+    if not isinstance(config, dict):
+        raise TargetError(f"{hooks_path} 的根节点必须是 JSON 对象")
+    hooks = config.setdefault("hooks", {})
     if not isinstance(hooks, dict):
-        return False, f"{path} 缺少 hooks 对象"
-    duplicated = []
-    for event, entries in hooks.items():
+        raise TargetError(f"{hooks_path} 中的 hooks 必须是 JSON 对象")
+    hook_dir = Path(meta.get("hook_dir") or (hooks_path.parent / "hooks"))
+    command = build_command([str(venv_python), *PYTHON_UTF8_ARGS, str(hook_dir / "agent_relay_hook.py")])
+    changed = False
+    for event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"):
+        entries = hooks.setdefault(event, [])
         if not isinstance(entries, list):
-            continue
-        count = sum(
-            1 for entry in entries if isinstance(entry, dict)
-            for hook in (entry.get("hooks") or []) if is_agent_relay_hook(hook)
-        )
-        if count > 1:
-            duplicated.append(f"{event}×{count}")
-    if duplicated:
-        return False, "重复注册：" + "、".join(duplicated)
-    return True, "每事件 1 条"
+            raise TargetError(f"{hooks_path} 中的 hooks.{event} 必须是 JSON 数组")
+        seen_owned, event_changed = dedupe_agent_relay_entries(entries, command, 10)
+        changed = changed or event_changed
+        if not seen_owned:
+            entries.append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+            changed = True
+    if not changed:
+        return False
+    backup_file(hooks_path, "before-agentrelay-install")
+    atomic_write_json(hooks_path, config)
+    return True
 
 
 def audit_agent_hooks(targets: list[str], venv_python: Path, shim_path: Path) -> list[tuple[str, bool, str]]:
@@ -2438,7 +2990,8 @@ def audit_agent_hooks(targets: list[str], venv_python: Path, shim_path: Path) ->
         if meta.get("config_path") is None:
             results.append((target_id, True, "该目标无需 Hook 注册"))
             continue
-        ok, detail = registered_in_config(target_id, meta, venv_python, shim_path)
+        target_shim = _shim_path_for_target(meta, shim_path)
+        ok, detail = registered_in_config(target_id, meta, venv_python, target_shim)
         results.append((meta.get("label", target_id), ok, detail))
     return results
 
@@ -2465,11 +3018,20 @@ def repair_agent_hooks(targets: list[str], venv_python: Path, shim_path: Path) -
         if not path.is_file():
             report.append(f"{target_id}: 配置文件不存在 {path}")
             continue
-        if target_id == "claude":
-            command = shim_command(venv_python, shim_path, "claude")
+        target_shim = _shim_path_for_target(meta, shim_path) or shim_path
+        if target_id == "codex":
+            changed = _repair_codex_hooks(path, venv_python, meta)
+        elif target_id == "claude":
+            command = shim_command(venv_python, target_shim, "claude")
             changed = register_claude(path, command)
+        elif target_id == "hermes":
+            changed = register_hermes(path, venv_python, target_shim)
+        elif target_id == "kimi":
+            changed = register_kimi(path, venv_python, target_shim)
+        elif target_id == "antigravity":
+            changed = register_antigravity(path, venv_python, target_shim)
         else:
-            report.append(f"{target_id}: 请用配置页或安装器合并（hooks.json）")
+            report.append(f"{target_id}: 无需配置文件去重（扩展或仅 Skill 目标）")
             continue
         report.append(f"{target_id}: {'已收敛为每事件 1 条' if changed else '本来就是 1 条'}")
     return report
@@ -2485,14 +3047,14 @@ def cli_main(argv: list[str]) -> int:
         print("changed" if changed else "unchanged")
         return 0
     if argv[:1] == ["repair"]:
-        targets = [t.strip() for t in (argv[1] if len(argv) > 1 else "claude").split(",") if t.strip()]
+        targets = [t.strip() for t in (argv[1] if len(argv) > 1 else "codex,claude,hermes,kimi,antigravity").split(",") if t.strip()]
         venv_python = Path(sys.executable)
         shim_path = codex_home() / "skills" / "agent-relay" / "scripts" / "agentrelay_hook_shim.py"
         for line in repair_agent_hooks(targets, venv_python, shim_path):
             print(line)
         return 0
     if argv[:1] == ["check"]:
-        targets = [t.strip() for t in (argv[1] if len(argv) > 1 else "claude,codex").split(",") if t.strip()]
+        targets = [t.strip() for t in (argv[1] if len(argv) > 1 else "codex,claude,pi,hermes,kimi,antigravity").split(",") if t.strip()]
         venv_python = Path(sys.executable)
         shim_path = codex_home() / "skills" / "agent-relay" / "scripts" / "agentrelay_hook_shim.py"
         failing = 0
@@ -2502,8 +3064,8 @@ def cli_main(argv: list[str]) -> int:
         return 0 if failing == 0 else 1
     print(
         "用法：agent_targets.py register-hermes <config.yaml> <entries-json>\n"
-        "      agent_targets.py repair [claude,codex]\n"
-        "      agent_targets.py check [claude,codex]",
+        "      agent_targets.py repair [codex,claude,hermes,kimi,antigravity]\n"
+        "      agent_targets.py check [codex,claude,pi,hermes,kimi,antigravity]",
         file=sys.stderr,
     )
     return 2

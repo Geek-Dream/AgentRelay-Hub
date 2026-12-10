@@ -130,10 +130,10 @@ def _relative_time(timestamp: Any) -> str:
     return f"{age // 86400} 天前"
 
 
-def _page(home: Path | None = None, config_mode: str | None = None) -> str:
+def _page(home: Path | None = None, config_mode: str | None = None, wizard: bool = False) -> str:
     new_config_web = _optional_module("new_config_web")
 
-    return new_config_web.render(public_config(home, config_mode=config_mode))
+    return new_config_web.render(public_config(home, config_mode=config_mode, wizard=wizard))
 
 
 def _activity_evidence(config: dict[str, Any], home: Path) -> dict[str, Any]:
@@ -202,7 +202,11 @@ def _activity_evidence(config: dict[str, Any], home: Path) -> dict[str, Any]:
     }
 
 
-def public_config(home: Path | None = None, config_mode: str | None = None) -> dict[str, Any]:
+def public_config(
+    home: Path | None = None,
+    config_mode: str | None = None,
+    wizard: bool = False,
+) -> dict[str, Any]:
     """Assemble the page snapshot, isolating optional sections."""
     home = Path(home).expanduser() if home is not None else config_manager.codex_home()
     path = config_manager.config_path(home)
@@ -213,6 +217,11 @@ def public_config(home: Path | None = None, config_mode: str | None = None) -> d
     result["config_path"] = str(path)
     result["config_mode"] = mode
     result["config_saved"] = saved
+    result["wizard_enabled"] = bool(wizard)
+    result["messages"] = {
+        "enabled": config_manager.messages_enabled(config),
+        "live_invoke": config_manager.messages_live_invoke_enabled(config),
+    }
     try:
         fusion_mode = _optional_module("fusion_mode")
 
@@ -249,12 +258,20 @@ def public_config(home: Path | None = None, config_mode: str | None = None) -> d
         else:
             result["executables"] = [
                 {
-                    "agent": name,
-                    "label": name.title(),
-                    "path": shutil.which(name) or "",
-                    "ok": bool(shutil.which(name)),
+                    "agent": agent_id,
+                    "label": label,
+                    "path": shutil.which(binary) or "",
+                    "ok": bool(shutil.which(binary)),
                 }
-                for name in ("codex", "claude", "pi", "opencode", "hermes", "kimi")
+                for agent_id, label, binary in (
+                    ("codex", "Codex CLI", "codex"),
+                    ("claude", "Claude Code", "claude"),
+                    ("pi", "Pi", "pi"),
+                    ("opencode", "OpenCode", "opencode"),
+                    ("hermes", "Hermes", "hermes"),
+                    ("kimi", "Kimi Code", "kimi"),
+                    ("antigravity", "Antigravity", "agy"),
+                )
             ]
     except Exception as exc:
         result["executables"] = []
@@ -318,6 +335,13 @@ def _settings(config: dict[str, Any], data: dict[str, Any]) -> None:
         for key in ("enabled", "review_enabled"):
             if key in notifications:
                 target[key] = bool(notifications[key])
+    messages = data.get("messages")
+    if isinstance(messages, dict):
+        target = config.setdefault("messages", {"enabled": True, "live_invoke": True})
+        if "enabled" in messages:
+            target["enabled"] = bool(messages["enabled"])
+        if "live_invoke" in messages:
+            target["live_invoke"] = bool(messages["live_invoke"])
     router = data.get("api_router")
     if isinstance(router, dict) and router.get("port"):
         try:
@@ -517,7 +541,9 @@ def _agent_registry() -> dict[str, dict]:
     return _optional_module("agent_targets").agent_targets()
 
 
-def _connect_agent(config: dict[str, Any], target_id: str) -> dict[str, Any]:
+def _connect_agent(
+    config: dict[str, Any], target_id: str, home: Path | None = None
+) -> dict[str, Any]:
     """Install one agent's Skill and Hook registration from the page."""
     at = _optional_module("agent_targets")
     registry = at.agent_targets()
@@ -536,7 +562,8 @@ def _connect_agent(config: dict[str, Any], target_id: str) -> dict[str, Any]:
     if target_id not in targets:
         targets.append(target_id)
         config["install_targets"] = targets
-        config_manager.save_config(config, config_manager.codex_home())
+        target_home = Path(home).expanduser() if home is not None else config_manager.codex_home()
+        config_manager.save_config(config, target_home)
     return {
         "ok": True,
         "message": f"{meta['label']} 已接入",
@@ -544,7 +571,9 @@ def _connect_agent(config: dict[str, Any], target_id: str) -> dict[str, Any]:
     }
 
 
-def _disconnect_agent(config: dict[str, Any], target_id: str) -> dict[str, Any]:
+def _disconnect_agent(
+    config: dict[str, Any], target_id: str, home: Path | None = None
+) -> dict[str, Any]:
     """Remove only AgentRelay-owned Hook registrations and files."""
     at = _optional_module("agent_targets")
     registry = at.agent_targets()
@@ -559,7 +588,8 @@ def _disconnect_agent(config: dict[str, Any], target_id: str) -> dict[str, Any]:
         if isinstance(item, str) and item != target_id
     ]
     config["install_targets"] = targets
-    config_manager.save_config(config, config_manager.codex_home())
+    target_home = Path(home).expanduser() if home is not None else config_manager.codex_home()
+    config_manager.save_config(config, target_home)
     return {
         "ok": True,
         "message": f"{meta['label']} 已移除接入",
@@ -567,8 +597,36 @@ def _disconnect_agent(config: dict[str, Any], target_id: str) -> dict[str, Any]:
     }
 
 
+def _register_mcp_target(target_id: str, home: Path | None = None) -> dict[str, Any]:
+    """安全注册 AgentRelay 内置 MCP 服务器到指定宿主的配置文件（保留已有 MCP）。"""
+    target = str(target_id or "").strip().lower()
+    if target not in {"antigravity", "claude"}:
+        raise ValueError("目前一键 MCP 接入支持 antigravity 或 claude")
+    mcp = _optional_module("agentrelay_mcp")
+    base = Path(home).expanduser() if home is not None else config_manager.codex_home()
+    venv_py = base / "agentrelay-env" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    script = base / "skills" / "agent-relay" / "scripts" / "agentrelay_mcp.py"
+    entry = mcp.mcp_server_entry(
+        python_path=venv_py if venv_py.is_file() else Path(sys.executable),
+        script_path=script if script.is_file() else Path(mcp.__file__).resolve(),
+    )
+    if target == "antigravity":
+        import os as _os
+        ag_home = Path(_os.environ.get("ANTIGRAVITY_HOME", str(Path.home() / ".gemini" / "config"))).expanduser()
+        cfg_path = ag_home / "mcp_config.json"
+    else:
+        cfg_path = Path.home() / ".claude.json"
+    changed = mcp.register_mcp_config(cfg_path, entry)
+    return {
+        "ok": True,
+        "changed": changed,
+        "path": str(cfg_path),
+        "message": f"已{'写入' if changed else '确认存在'} {target} 的 AgentRelay MCP 配置：{cfg_path}",
+    }
+
+
 def run_configurator(
-    *, home: Path | None = None, opener=None, config_mode: str | None = None
+    *, home: Path | None = None, opener=None, config_mode: str | None = None, wizard: bool = False
 ) -> None:
     """Serve the new console on a random loopback port until /api/close."""
     install = _install_module()
@@ -614,11 +672,11 @@ def run_configurator(
             try:
                 if parsed.path == "/":
                     self._send(
-                        _page(home, config_mode=config_mode),
+                        _page(home, config_mode=config_mode, wizard=wizard),
                         content_type="text/html; charset=utf-8",
                     )
                 elif parsed.path == "/api/config":
-                    self._send({"config": public_config(home, config_mode=config_mode)})
+                    self._send({"config": public_config(home, config_mode=config_mode, wizard=wizard)})
                 elif parsed.path == "/api/messages/peers":
                     agent_message_probe = _optional_module("agent_message_probe")
                     MessageBus = _optional_module("agent_message_bus").MessageBus
@@ -660,6 +718,26 @@ def run_configurator(
                 {"name": "Hook 配置", "ok": (home / "hooks.json").is_file(), "detail": str(home / "hooks.json")},
                 {"name": "审查官终端", "ok": terminal_ok, "detail": terminal_detail},
             ]
+            try:
+                at = _optional_module("agent_targets")
+                registry = at.agent_targets(home)
+                for target_id in config.get("install_targets") or []:
+                    meta = registry.get(str(target_id))
+                    if not meta or meta["level"] == "skill-only":
+                        continue
+                    target_shim = Path(meta["skill_dir"]) / "scripts" / "agentrelay_hook_shim.py"
+                    ok, detail = at.registered_in_config(str(target_id), meta, venv, target_shim)
+                    checks.append({
+                        "name": f"{meta['label']} Hook 注册",
+                        "ok": ok,
+                        "detail": detail,
+                    })
+            except Exception as exc:
+                checks.append({
+                    "name": "Hook 注册检查",
+                    "ok": False,
+                    "detail": f"检查未完成：{exc}",
+                })
             return checks
 
         def do_POST(self) -> None:
@@ -694,12 +772,15 @@ def run_configurator(
                     self._send({"config": public_config(home, config_mode=config_mode)})
                 elif parsed.path == "/api/agents/connect":
                     config = config_manager.load_config(home)
-                    result = _connect_agent(config, str(data.get("id") or ""))
+                    result = _connect_agent(config, str(data.get("id") or ""), home=home)
                     self._send({"result": result, "config": public_config(home, config_mode=config_mode)})
                 elif parsed.path == "/api/agents/disconnect":
                     config = config_manager.load_config(home)
-                    result = _disconnect_agent(config, str(data.get("id") or ""))
-                    self._send({"result": result, "config": public_config(home, config_mode=config_mode)})
+                    result = _disconnect_agent(config, str(data.get("id") or ""), home=home)
+                    self._send({"result": result, "config": public_config(home, config_mode=config_mode, wizard=wizard)})
+                elif parsed.path == "/api/mcp/register":
+                    result = _register_mcp_target(str(data.get("target") or ""), home=home)
+                    self._send({"result": result, "config": public_config(home, config_mode=config_mode, wizard=wizard)})
                 elif parsed.path == "/api/messages/probe":
                     agent_message_probe = _optional_module("agent_message_probe")
                     MessageBus = _optional_module("agent_message_bus").MessageBus

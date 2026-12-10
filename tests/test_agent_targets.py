@@ -57,9 +57,10 @@ class AgentTargetRegistryTests(unittest.TestCase):
             self.assertTrue(text.startswith("---\ndescription: 让助手分担耗时调查、批量阅读或独立实现\n---\n"))
     def test_registry_covers_requested_agents(self):
         registry = targets.agent_targets()
-        for expected in ("codex", "claude", "pi", "opencode", "hermes", "kimi"):
+        for expected in ("codex", "claude", "pi", "opencode", "hermes", "kimi", "antigravity"):
             self.assertIn(expected, registry)
         self.assertEqual(registry["opencode"]["level"], "skill-only")
+        self.assertEqual(registry["antigravity"]["level"], "full")
         self.assertTrue(any(a["id"] == "deepseek-cli" for a in targets.UNSUPPORTED_AGENTS))
 
     def test_kimi_skill_dir_uses_kimi_code_home(self):
@@ -76,7 +77,7 @@ class AgentTargetRegistryTests(unittest.TestCase):
         detected = targets.detect_agents(targets.agent_targets())
         self.assertEqual(
             set(detected),
-            {"codex", "claude", "pi", "opencode", "hermes", "kimi"},
+            {"codex", "claude", "pi", "opencode", "hermes", "kimi", "antigravity"},
         )
         self.assertTrue(all(isinstance(value, bool) for value in detected.values()))
 
@@ -393,11 +394,23 @@ class ClaudeRegistrationTests(unittest.TestCase):
         self.assertTrue(ok, detail)
         self.assertEqual(detail, "每事件 1 条")
 
-    def test_duplicate_hook_check_never_claims_other_hosts_are_verified(self):
-        """Only Claude's JSON is inspected, so say so instead of returning OK."""
-        ok, detail = targets._duplicate_hook_check("codex", {"config_path": Path("/x")})
-        self.assertTrue(ok)
-        self.assertIn("安装流程合并", detail)
+    def test_duplicate_hook_check_inspects_codex_and_reports_duplicates(self):
+        """Codex hooks.json must be inspected instead of silently returning OK."""
+        ok, detail = targets._duplicate_hook_check("codex", {"config_path": Path("/nonexistent/hooks.json")})
+        self.assertFalse(ok)
+        self.assertIn("不存在", detail)
+
+        self.settings.write_text(json.dumps({
+            "hooks": {
+                "PreToolUse": [
+                    {"hooks": [{"type": "command", "command": "/py /hooks/agent_relay_hook.py"}]},
+                    {"hooks": [{"type": "command", "command": "/py /claude/agentrelay_hook_shim.py --target claude"}]},
+                ]
+            },
+        }), encoding="utf-8")
+        ok, detail = targets._duplicate_hook_check("codex", {"config_path": self.settings})
+        self.assertFalse(ok)
+        self.assertIn("PreToolUse×2", detail)
 
     def test_registered_in_config_requires_explicit_claude_target(self):
         venv = Path("/venv/bin/python")
@@ -1449,6 +1462,223 @@ class SkillTreeReplacementTests(unittest.TestCase):
         self.assertEqual(
             (destination / "SKILL.md").read_text(encoding="utf-8"), "old"
         )
+
+
+class AntigravityAndRepairRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="agentrelay-antigravity-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_antigravity_register_preserves_orca_dedupes_and_uninstalls(self):
+        hooks_path = self.tmp / "hooks.json"
+        orca_group = {
+            "PreInvocation": [{"type": "command", "command": "/bin/sh orca.sh", "timeout": 10}],
+        }
+        stale_group = {
+            "PreInvocation": [{"type": "command", "command": "python agentrelay_hook_shim.py --target antigravity", "timeout": 10}],
+        }
+        hooks_path.write_text(
+            json.dumps({"orca-status": orca_group, "agentrelay-old": stale_group}),
+            encoding="utf-8",
+        )
+        venv = Path("/venv/bin/python")
+        shim_path = self.tmp / "skills" / "agent-relay" / "scripts" / "agentrelay_hook_shim.py"
+        self.assertTrue(targets.register_antigravity(hooks_path, venv, shim_path))
+        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["orca-status"], orca_group)
+        self.assertNotIn("agentrelay-old", data)
+        self.assertIn("agentrelay", data)
+        for event in targets.ANTIGRAVITY_FLAT_EVENTS:
+            self.assertEqual(len(data["agentrelay"][event]), 1)
+            self.assertIn("command", data["agentrelay"][event][0])
+        for event in targets.ANTIGRAVITY_TOOL_EVENTS:
+            self.assertEqual(data["agentrelay"][event][0]["matcher"], "*")
+            self.assertEqual(len(data["agentrelay"][event][0]["hooks"]), 1)
+        # Idempotent second run
+        self.assertFalse(targets.register_antigravity(hooks_path, venv, shim_path))
+
+        meta = {
+            "id": "antigravity",
+            "label": "Antigravity",
+            "level": "full",
+            "skill_dir": self.tmp / "skills" / "agent-relay",
+            "config_path": hooks_path,
+        }
+        ok, detail = targets.registered_in_config("antigravity", meta, venv, shim_path)
+        self.assertTrue(ok, detail)
+        dup_ok, dup_detail = targets._duplicate_hook_check("antigravity", meta)
+        self.assertTrue(dup_ok, dup_detail)
+
+        # Uninstall removes only agentrelay and preserves orca-status
+        targets._remove_agent_relay_registration("antigravity", meta)
+        after = json.loads(hooks_path.read_text(encoding="utf-8"))
+        self.assertEqual(after, {"orca-status": orca_group})
+
+    def test_antigravity_windows_command_uses_cmd_compatible_guard(self):
+        cmd = targets.antigravity_shim_command(
+            Path(r"C:\Program Files (x86)\Test\python.exe"),
+            Path(r"C:\Program Files (x86)\Test\agentrelay_hook_shim.py"),
+            "PreToolUse",
+            platform_name="nt",
+        )
+        self.assertIn("if not exist", cmd)
+        self.assertIn('{"decision":"allow"}', cmd)
+        self.assertNotIn("if [ -f", cmd)
+        # else 后不包外层括号，避免 (x86) 提前闭合 cmd.exe 的 if 块
+        self.assertIn(") else ", cmd)
+
+    def test_antigravity_shim_protocol_end_to_end(self):
+        isolated_home = self.tmp / "codex-home"
+        targets.approval_policy.save_policy(isolated_home, "strict")
+        probe_env = {
+            **os.environ,
+            "CODEX_HOME": str(isolated_home),
+            "AGENTRELAY_MAIN_HOOK": str(PROJECT_ROOT / "hooks" / "agent_relay_hook.py"),
+            "AGENTRELAY_SCRIPTS": str(PROJECT_ROOT / "scripts"),
+            "AGENTRELAY_MESSAGES": "off",
+            "AGENTRELAY_TARGET": "antigravity",
+        }
+        ok, detail = targets.verify_antigravity_protocol(
+            venv_python=Path(sys.executable),
+            shim_path=PROJECT_ROOT / "scripts" / "agentrelay_hook_shim.py",
+            workspace=PROJECT_ROOT,
+            session_id="test-ag-e2e",
+            probe_env=probe_env,
+        )
+        self.assertTrue(ok, detail)
+
+    def test_antigravity_shim_translates_stop_and_post_tool(self):
+        out, err, code = shim.render_for_target(
+            json.dumps({"decision": "block", "reason": "还缺测试证据"}),
+            "antigravity",
+            "Stop",
+        )
+        self.assertEqual((err, code), ("", 0))
+        self.assertEqual(json.loads(out), {"decision": "continue", "reason": "还缺测试证据"})
+
+        out_allow, _, _ = shim.render_for_target("", "antigravity", "PreToolUse")
+        self.assertEqual(json.loads(out_allow), {"decision": "allow"})
+
+        out_post, _, _ = shim.render_for_target(
+            json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "ctx"}}),
+            "antigravity",
+            "PostToolUse",
+        )
+        self.assertEqual(json.loads(out_post), {})
+
+    def test_repair_collapses_codex_and_kimi_duplicates(self):
+        codex_hooks = self.tmp / "codex-hooks.json"
+        codex_hooks.write_text(json.dumps({
+            "hooks": {
+                event: [
+                    {"hooks": [{"type": "command", "command": "/py /codex/hooks/agent_relay_hook.py"}]},
+                    {"hooks": [{"type": "command", "command": "/py /claude/skills/agent-relay/scripts/agentrelay_hook_shim.py --target claude"}]},
+                ]
+                for event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop")
+            }
+        }), encoding="utf-8")
+        kimi_toml = self.tmp / "kimi.toml"
+        kimi_shim = self.tmp / "kimi-skill" / "scripts" / "agentrelay_hook_shim.py"
+        kimi_cmd = targets.shim_command(Path("/venv/bin/python"), kimi_shim, "kimi", "Stop")
+        kimi_toml.write_text(
+            f'[[hooks]]\nevent = "Stop"\ncommand = {json.dumps(kimi_cmd)}\ntimeout = 15\n\n'
+            f'[[hooks]]\nevent = "Stop"\ncommand = {json.dumps(kimi_cmd)}\ntimeout = 15\n',
+            encoding="utf-8",
+        )
+        patched = {
+            "codex": {
+                "label": "Codex CLI",
+                "level": "full",
+                "config_path": codex_hooks,
+                "hook_dir": self.tmp / "hooks",
+                "skill_dir": self.tmp / "codex-skill",
+            },
+            "kimi": {
+                "label": "Kimi Code",
+                "level": "full",
+                "config_path": kimi_toml,
+                "skill_dir": self.tmp / "kimi-skill",
+            },
+        }
+        with patch.object(targets, "agent_targets", return_value=patched):
+            before_codex = targets.audit_agent_hooks(["codex"], Path("/venv/bin/python"), Path("/unused"))
+            self.assertFalse(before_codex[0][1])
+            report = targets.repair_agent_hooks(["codex", "kimi"], Path("/venv/bin/python"), Path("/unused"))
+            self.assertTrue(any("codex: 已收敛" in line for line in report), report)
+            self.assertTrue(any("kimi: 已收敛" in line for line in report), report)
+            after = targets.audit_agent_hooks(["codex", "kimi"], Path("/venv/bin/python"), Path("/unused"))
+            self.assertTrue(all(item[1] for item in after), after)
+
+    def test_audit_uses_each_targets_own_shim_path_instead_of_codex_path(self):
+        claude_settings = self.tmp / "claude-settings.json"
+        claude_skill = self.tmp / "claude" / "skills" / "agent-relay"
+        claude_shim = claude_skill / "scripts" / "agentrelay_hook_shim.py"
+        codex_shim = self.tmp / "codex" / "skills" / "agent-relay" / "scripts" / "agentrelay_hook_shim.py"
+        venv = Path("/venv/bin/python")
+        targets.register_claude(
+            claude_settings,
+            targets.shim_command(venv, claude_shim, "claude"),
+        )
+        patched = {
+            "claude": {
+                "label": "Claude Code",
+                "level": "full",
+                "skill_dir": claude_skill,
+                "config_path": claude_settings,
+            },
+        }
+        with patch.object(targets, "agent_targets", return_value=patched):
+            results = targets.audit_agent_hooks(["claude"], venv, codex_shim)
+        self.assertTrue(results[0][1], results[0][2])
+
+    def test_verify_pi_visible_cards_does_not_pollute_real_pi_dir(self):
+        pi_root = self.tmp / "real-pi-agent"
+        ext_path = pi_root / "extensions" / "agent-relay.ts"
+        targets.write_pi_extension(ext_path, Path(sys.executable), PROJECT_ROOT / "scripts" / "agentrelay_hook_shim.py")
+        isolated_home = self.tmp / "isolated"
+        isolated_home.mkdir()
+        targets.approval_policy.save_policy(isolated_home, "strict")
+        ok, detail = targets.verify_pi_visible_cards(
+            ext_path,
+            main_hook=PROJECT_ROOT / "hooks" / "agent_relay_hook.py",
+            shim_path=PROJECT_ROOT / "scripts" / "agentrelay_hook_shim.py",
+            workspace=PROJECT_ROOT,
+            isolated_home=isolated_home,
+            venv_python=Path(sys.executable),
+            session_id="test-pi-clean",
+        )
+        self.assertFalse((pi_root / "node_modules").exists(), "不应在真实 Pi 目录残留 node_modules")
+        if shutil.which("node"):
+            node_ver = targets._node_version_tuple(shutil.which("node"))
+            if node_ver and node_ver >= (22, 6):
+                self.assertTrue(ok, detail)
+
+    def test_official_skill_download_failure_still_installs_core_hooks(self):
+        from scripts import installer, skill_catalog
+
+        called = {}
+
+        def fake_loop(target_ids, skill_ids, catalog, **kwargs):
+            called["target_ids"] = target_ids
+            called["official_error"] = kwargs.get("official_error")
+            called["official_skill_ids"] = kwargs.get("official_skill_ids")
+            return {"codex": [{"name": "Hook 配置", "ok": True, "detail": "ok"}]}, {"codex": "官方 Skill 下载失败"}
+
+        fake_catalog = {
+            "skills": [
+                {"id": "docx", "install_method": skill_catalog.OFFICIAL_DOWNLOAD_METHOD, "installable": True},
+                {"id": "vue-best-practices", "source_type": skill_catalog.BUNDLED_SOURCE, "installable": True},
+            ]
+        }
+        with patch.object(installer, "load_install_skill_catalog", return_value=fake_catalog), \
+                patch.object(skill_catalog, "download_official_archive", side_effect=skill_catalog.CatalogError("network down")), \
+                patch.object(installer, "_apply_agent_targets_loop", side_effect=fake_loop):
+            results, errors = installer.apply_agent_targets(["codex"], ["docx", "vue-best-practices"])
+        self.assertEqual(called["target_ids"], ["codex"])
+        self.assertIn("network down", called["official_error"])
+        self.assertEqual(called["official_skill_ids"], {"docx"})
+        self.assertIn("codex", results)
+        self.assertIn("codex", errors)
 
 
 if __name__ == "__main__":

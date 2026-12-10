@@ -885,12 +885,6 @@ def download_official_archive(destination: Path) -> Path:
     if destination.is_symlink():
         raise CatalogError(f"Official Skill download target is a symlink: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.",
-        suffix=".tmp",
-        dir=destination.parent,
-    )
-    temporary = Path(temporary_name)
     request = urllib.request.Request(
         OFFICIAL_SKILL_ARCHIVE_URL,
         headers={
@@ -898,46 +892,57 @@ def download_official_archive(destination: Path) -> Path:
             "User-Agent": "AgentRelay-Skill-Installer/1",
         },
     )
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                raw_length = response.headers.get("Content-Length")
-                if raw_length:
-                    try:
-                        content_length = int(raw_length)
-                    except ValueError as exc:
-                        raise CatalogError(
-                            "Official Skill archive returned an invalid Content-Length"
-                        ) from exc
-                    if content_length > OFFICIAL_SKILL_DOWNLOAD_MAX_BYTES:
-                        raise CatalogError(
-                            "Official Skill archive exceeds the download size limit"
-                        )
-                total = 0
-                while True:
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > OFFICIAL_SKILL_DOWNLOAD_MAX_BYTES:
-                        raise CatalogError(
-                            "Official Skill archive exceeds the download size limit"
-                        )
-                    output.write(chunk)
-                if total == 0:
-                    raise CatalogError("Official Skill archive download was empty")
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, destination)
-    except (urllib.error.URLError, OSError) as exc:
-        raise CatalogError(
-            f"Cannot download Anthropic official Skills from "
-            f"{OFFICIAL_SKILL_ARCHIVE_URL}: {exc}"
-        ) from exc
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-    return destination
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            dir=destination.parent,
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as output:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    raw_length = response.headers.get("Content-Length")
+                    if raw_length:
+                        try:
+                            content_length = int(raw_length)
+                        except ValueError as exc:
+                            raise CatalogError(
+                                "Official Skill archive returned an invalid Content-Length"
+                            ) from exc
+                        if content_length > OFFICIAL_SKILL_DOWNLOAD_MAX_BYTES:
+                            raise CatalogError(
+                                "Official Skill archive exceeds the download size limit"
+                            )
+                    total = 0
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > OFFICIAL_SKILL_DOWNLOAD_MAX_BYTES:
+                            raise CatalogError(
+                                "Official Skill archive exceeds the download size limit"
+                            )
+                        output.write(chunk)
+                    if total == 0:
+                        raise CatalogError("Official Skill archive download was empty")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, destination)
+            return destination
+        except (urllib.error.URLError, OSError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                continue
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+    raise CatalogError(
+        f"Cannot download Anthropic official Skills from "
+        f"{OFFICIAL_SKILL_ARCHIVE_URL}: {last_exc}"
+    ) from last_exc
 
 
 @contextmanager

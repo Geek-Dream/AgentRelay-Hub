@@ -259,10 +259,26 @@ def merge_agent_message_context(stdout_text: str, event_name: str, context: str)
     return json.dumps(output, ensure_ascii=False)
 
 
+def _messages_feature_enabled() -> bool:
+    env_flag = os.environ.get("AGENTRELAY_MESSAGES", "").strip().lower()
+    if env_flag in {"0", "off", "false", "no"}:
+        return False
+    if env_flag in {"1", "on", "true", "yes"}:
+        return True
+    try:
+        try:
+            from scripts import config_manager
+        except ImportError:
+            import config_manager
+        cfg = config_manager.load_config(CODEX_HOME)
+        return config_manager.messages_enabled(cfg)
+    except Exception:
+        return True
+
+
 def agent_message_context(payload: dict, event_name: str) -> str:
     """Register this host session and release queued peer messages at safe events."""
-    enabled = os.environ.get("AGENTRELAY_MESSAGES", "on").strip().lower()
-    if enabled not in {"1", "on", "true", "yes"} or not isinstance(payload, dict):
+    if not _messages_feature_enabled() or not isinstance(payload, dict):
         return ""
     session_id = str(
         payload.get("session_id")
@@ -328,6 +344,10 @@ def agent_message_context(payload: dict, event_name: str) -> str:
             adapter=adapter,
             endpoint=endpoint,
         )
+        # Antigravity 的 PostToolUse 协议不支持 additionalContext；若此时消费收件箱，
+        # 模型将看不到消息。因此仅更新心跳，留待下次 PreInvocation/UserPromptSubmit 投递。
+        if target == "antigravity" and event_name == "PostToolUse":
+            return ""
         messages = bus.inbox(
             address,
             limit=10,
@@ -381,7 +401,7 @@ def valid_hook_output(value: str, event_name: str | None = None) -> bool:
     if output_event != expected_output_event:
         return False
 
-    if event_name in {"PostToolUse", "PostToolUseFailure", "UserPromptSubmit"}:
+    if event_name in {"SessionStart", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit"}:
         return (
             isinstance(output.get("additionalContext"), str)
             and bool(output["additionalContext"].strip())
@@ -415,8 +435,10 @@ def main() -> int:
         if isinstance(payload, dict):
             event_name = str(
                 payload.get("hook_event_name")
+                or payload.get("hookEventName")
                 or payload.get("event")
                 or payload.get("event_name")
+                or payload.get("eventName")
                 or ""
             )
         ingest_tracker_context(payload)
@@ -429,7 +451,7 @@ def main() -> int:
             errors="replace",
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=8,
+            timeout=12,
             check=False,
             env=_utf8_environment(),
         )

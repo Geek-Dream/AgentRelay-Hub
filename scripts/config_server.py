@@ -418,13 +418,13 @@ def run_web_configurator(*, home=None, opener=None) -> None:
                     ]
                     try:
                         from scripts import agent_targets as at
-                        registry = at.agent_targets()
-                        shim = target_skill / "scripts" / "agentrelay_hook_shim.py"
+                        registry = at.agent_targets(home)
                         for target_id in config.get("install_targets") or []:
                             meta = registry.get(str(target_id))
                             if not meta or meta["level"] == "skill-only":
                                 continue
-                            ok, detail = at.registered_in_config(str(target_id), meta, venv_python, shim)
+                            target_shim = Path(meta["skill_dir"]) / "scripts" / "agentrelay_hook_shim.py"
+                            ok, detail = at.registered_in_config(str(target_id), meta, venv_python, target_shim)
                             checks.append({
                                 "name": f"{meta['label']} Hook 注册",
                                 "ok": ok,

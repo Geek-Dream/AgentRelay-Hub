@@ -192,6 +192,38 @@ class BrowserInteractionPolicyTests(unittest.TestCase):
         self.browse._launch(playwright, "foreground")
         playwright.chromium.launch.assert_called_with(headless=False)
 
+    def test_heredoc_script_write_does_not_trigger_browser_gate(self):
+        cat_write = (
+            "cat > /private/tmp/shots_hz.mjs <<'EOF'\n"
+            "import { chromium } from 'playwright';\n"
+            "const b = await chromium.launch({ headless: true });\n"
+            "await page.click('#drill-1');\n"
+            "await page.click('#drill-2');\n"
+            "EOF"
+        )
+        tee_write = (
+            "cd /tmp && tee shots.py <<'EOF'\n"
+            "from playwright.sync_api import sync_playwright\n"
+            "page.click('#a')\n"
+            "EOF"
+        )
+        self.assertIsNone(self.policy.interaction_request("exec_command", {"cmd": cat_write}))
+        self.assertIsNone(self.policy.interaction_request("exec_command", {"cmd": tee_write}))
+
+    def test_interpreter_heredoc_still_detects_browser_execution(self):
+        py_run = (
+            "python3 - <<'EOF'\n"
+            "from playwright.sync_api import sync_playwright\n"
+            "with sync_playwright() as p:\n"
+            "    b = p.chromium.launch(headless=True)\n"
+            "    page.click('#a')\n"
+            "EOF"
+        )
+        request = self.policy.interaction_request("exec_command", {"cmd": py_run})
+        self.assertIsNotNone(request)
+        self.assertEqual(request["kind"], "browser_automation")
+        self.assertEqual(request["interaction_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

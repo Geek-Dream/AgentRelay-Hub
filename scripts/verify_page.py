@@ -89,9 +89,9 @@ def _check_page(page, output: Path, target_selector: str = "", expected: dict[st
             if message.type == "error" else None)
     page.on("requestfailed", lambda request: browser_error(f"requestfailed: {request.url}"))
     page.wait_for_selector("body", state="visible")
-    # The page may open on either the guided wizard or the overview panel, so
-    # the config shell is detected by its navigation instead of one view.
+    # The page may open on either the guided wizard, legacy overview, or new console.
     is_config = bool(page.locator('.nav [data-tab="overview"]').count())
+    is_new_console = not is_config and bool(page.locator('[data-goto="overview"]').count())
     if is_config:
         for tab in ("commander", "web", "local", "api", "security", "voice", "overview"):
             page.locator(f'.nav [data-tab="{tab}"]').first.click()
@@ -101,6 +101,12 @@ def _check_page(page, output: Path, target_selector: str = "", expected: dict[st
         page.locator('[data-theme-choice="dark"]').click()
         page.wait_for_function("document.documentElement.dataset.theme === 'dark'")
         page.locator('.nav [data-tab="overview"]').first.click()
+    elif is_new_console:
+        for tab in ("agents", "models", "fusion", "commander", "sessions", "overview"):
+            btn = page.locator(f'[data-goto="{tab}"]').first
+            if btn.count():
+                btn.click()
+                page.wait_for_timeout(120)
     if not (page.locator("body").inner_text() or "").strip():
         layout_errors.append("page body is empty")
         errors.append("page body is empty")
@@ -155,7 +161,7 @@ def _check_page(page, output: Path, target_selector: str = "", expected: dict[st
     interactive_count = interactive.count()
     interaction_details = []
     interaction_passed = True
-    if interactive_count and not is_config:
+    if interactive_count and not is_config and not is_new_console:
         try:
             button = page.locator("button:not([disabled]), input[type=button]:not([disabled]), input[type=submit]:not([disabled])").first
             if button.count():
@@ -186,6 +192,8 @@ def _check_page(page, output: Path, target_selector: str = "", expected: dict[st
             interaction_details.append(f"交互失败：{exc}")
     if is_config:
         interaction_details.append("六导航、双主题和 Web 表单已真实操作")
+    elif is_new_console:
+        interaction_details.append("新版配置页导航已真实切换并检查")
     nonvisual_checks = [
         {
             "check": "dom",
@@ -234,7 +242,16 @@ def _load_visual_review():
     return visual_review
 
 
-def _config_page() -> str:
+def _config_page(variant: str = "legacy") -> str:
+    if variant == "new":
+        try:
+            from scripts.new_config_web import render as render_new_page
+        except ImportError:
+            spec = importlib.util.spec_from_file_location("agentrelay_new_config_web", SCRIPT_DIR / "new_config_web.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            render_new_page = module.render
+        return render_new_page(_sample_config())
     try:
         from scripts.config_web import build_config_page
     except ImportError:
@@ -250,6 +267,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", help="bind evidence to this Hook session (auto-detected when omitted)")
     parser.add_argument("--url", help="existing local page; default renders current config_web.py")
+    parser.add_argument("--page", choices=("legacy", "new"), default="", help="rendered page variant when --url is omitted")
     parser.add_argument("--output", type=Path, help="evidence directory (session mode has a safe default)")
     parser.add_argument("--target-selector", default="", help="CSS selector of the element being changed")
     parser.add_argument("--expected", default="{}", help="JSON object of expected computed style values")
@@ -313,11 +331,12 @@ def main() -> int:
             browser = playwright.chromium.launch(headless=True)
             browser_name = browser.browser_type.name
             try:
-                content = None if args.url else _config_page()
-                if args.session and not args.url:
+                variant = args.page or "legacy"
+                if args.session and not args.url and not args.page:
                     files = page_verification.read_state(codex_home, args.session).get("files") or {}
-                    if any(Path(value).name == "config_web.py" for value in files):
-                        content = _config_page()
+                    if any(Path(value).name == "new_config_web.py" for value in files):
+                        variant = "new"
+                content = None if args.url else _config_page(variant)
                 page = browser.new_page(viewport={"width": 1440, "height": 1000})
                 if content is not None:
                     page.set_content(content, wait_until="load")

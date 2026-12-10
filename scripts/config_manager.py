@@ -104,6 +104,10 @@ def default_config() -> dict[str, Any]:
         "notifications": {
             "enabled": False,
         },
+        "messages": {
+            "enabled": True,
+            "live_invoke": True,
+        },
         "voice": {
             "mode": "normal",
         },
@@ -122,6 +126,24 @@ def web_assist_enabled(config: Mapping[str, Any]) -> bool:
     if isinstance(value, Mapping):
         return bool(value.get("enabled", False))
     return bool(value) if isinstance(value, bool) else False
+
+
+def messages_enabled(config: Mapping[str, Any]) -> bool:
+    """Return whether cross-agent session collaboration is enabled."""
+    value = config.get("messages") if isinstance(config, Mapping) else None
+    if isinstance(value, Mapping):
+        return bool(value.get("enabled", True))
+    return bool(value) if isinstance(value, bool) else True
+
+
+def messages_live_invoke_enabled(config: Mapping[str, Any]) -> bool:
+    """Return whether live CLI peer invocation (e.g. agy/claude/codex) is allowed."""
+    if not messages_enabled(config):
+        return False
+    value = config.get("messages") if isinstance(config, Mapping) else None
+    if isinstance(value, Mapping):
+        return bool(value.get("live_invoke", True))
+    return True
 
 
 PROVIDER_CONCURRENCY_DEFAULTS = {

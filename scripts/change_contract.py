@@ -10,6 +10,8 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 try:
@@ -301,7 +303,7 @@ def _git_changes(workspace: str) -> list[str]:
     root = Path(workspace).resolve()
     try:
         result = subprocess.run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                                cwd=root, capture_output=True, timeout=5, check=False)
+                                cwd=root, capture_output=True, timeout=2.5, check=False)
     except (OSError, subprocess.SubprocessError):
         return []
     if result.returncode:
@@ -314,23 +316,106 @@ def _git_changes(workspace: str) -> list[str]:
     return sorted(set(changed))
 
 
+IGNORED_WORKTREE_PARTS = {
+    ".git", "__pycache__", "node_modules", "runtime", ".agentrelay",
+    ".venv", "venv", "dist", "build", ".next", ".nuxt", ".cache", "target",
+}
+MAX_FULL_HASH_BYTES = 2 * 1024 * 1024
+MAX_WORKTREE_SCAN_FILES = 2000
+MAX_WORKTREE_SCAN_SECONDS = 1.5
+
+
+def _is_shared_non_project_root(root: Path) -> bool:
+    if root == root.parent:
+        return True
+    candidates = [
+        tempfile.gettempdir(),
+        os.environ.get("TMPDIR", ""),
+        os.environ.get("TEMP", ""),
+        os.environ.get("TMP", ""),
+    ]
+    shared: set[Path] = set()
+    for raw in candidates:
+        if raw and str(raw).strip():
+            try:
+                shared.add(Path(raw).expanduser().resolve())
+            except OSError:
+                continue
+    try:
+        shared.add(Path.home().resolve())
+    except OSError:
+        pass
+    if os.name == "nt":
+        win_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        try:
+            shared.add((Path(win_root) / "Temp").resolve())
+        except OSError:
+            pass
+    else:
+        for fixed in ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"):
+            try:
+                shared.add(Path(fixed).resolve())
+            except OSError:
+                continue
+    return root in shared
+
+
+def _file_digest(path: Path) -> str | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    if not path.is_file():
+        return None
+    if stat.st_size > MAX_FULL_HASH_BYTES:
+        return f"large:{stat.st_size}:{stat.st_mtime_ns}"
+    try:
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        return None
+
+
 def _is_ignored(path: Path, workspace: Path) -> bool:
     relative = path.relative_to(workspace)
-    return any(part in {".git", "__pycache__", "node_modules", "runtime", ".agentrelay"} for part in relative.parts)
+    return any(part in IGNORED_WORKTREE_PARTS for part in relative.parts)
 
 
 def _worktree_files(workspace: str) -> dict[str, str | None]:
     root = Path(workspace).resolve()
-    if not root.is_dir():
+    if not root.is_dir() or _is_shared_non_project_root(root):
         return {}
-    return {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in root.rglob("*") if path.is_file() and not _is_ignored(path, root)}
+    result: dict[str, str | None] = {}
+    deadline = time.monotonic() + MAX_WORKTREE_SCAN_SECONDS
+    scanned = 0
+    for current, directories, filenames in os.walk(root, topdown=True, onerror=lambda _error: None):
+        directories[:] = [name for name in directories if name not in IGNORED_WORKTREE_PARTS]
+        for filename in filenames:
+            if scanned >= MAX_WORKTREE_SCAN_FILES or time.monotonic() >= deadline:
+                directories[:] = []
+                return result
+            path = Path(current) / filename
+            if _is_ignored(path, root):
+                continue
+            digest = _file_digest(path)
+            if digest is not None:
+                result[path.relative_to(root).as_posix()] = digest
+            scanned += 1
+    return result
+
+
 def snapshot(workspace: str, files: Iterable[str]) -> dict[str, str | None]:
     root = Path(workspace).resolve()
     result = {}
     for relative in normalize_files(workspace, files):
         path = root / relative
-        result[relative] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        result[relative] = _file_digest(path) if path.is_file() else None
     return result
 
 
@@ -339,7 +424,7 @@ def changed_files(workspace: str, before: dict[str, str | None]) -> list[str]:
     root = Path(workspace).resolve()
     try:
         result = subprocess.run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                                cwd=root, capture_output=True, timeout=5, check=False)
+                                cwd=root, capture_output=True, timeout=2.5, check=False)
     except (OSError, subprocess.SubprocessError):
         result = None
     if result is not None and result.returncode == 0:

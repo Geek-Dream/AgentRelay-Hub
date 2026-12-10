@@ -108,18 +108,36 @@ def _repair_hook_registrations(install, home: Path | None = None) -> None:
     )
     if home is None:
         return
-    settings = home / ".claude" / "settings.json"
-    shim = home / ".claude" / "skills" / "agent-relay" / "scripts" / "agentrelay_hook_shim.py"
-    if not settings.is_file() or not shim.is_file():
-        return
-    try:
-        from scripts import agent_targets
+    for target_id in ("claude", "hermes", "kimi", "antigravity"):
+        try:
+            from scripts import agent_targets
 
-        command = agent_targets.shim_command(Path(venv_python), shim, "claude")
-        if agent_targets.register_claude(settings, command):
-            print("[修复] Claude Hook 重复注册已收敛为每事件 1 条。")
-    except (OSError, RuntimeError, ValueError) as exc:
-        print(f"[提示] Claude Hook 自动修复跳过：{exc}", file=sys.stderr)
+            registry = agent_targets.agent_targets(base)
+            meta = registry.get(target_id)
+            if not meta or not meta.get("config_path"):
+                continue
+            config_file = Path(meta["config_path"])
+            if not config_file.is_relative_to(home):
+                continue
+            shim = Path(meta["skill_dir"]) / "scripts" / "agentrelay_hook_shim.py"
+            if not config_file.is_file() or not shim.is_file():
+                continue
+            changed = False
+            if target_id == "claude":
+                command = agent_targets.shim_command(Path(venv_python), shim, "claude")
+                changed = agent_targets.register_claude(config_file, command)
+            elif target_id == "hermes":
+                changed = agent_targets.register_hermes(config_file, Path(venv_python), shim)
+            elif target_id == "kimi":
+                changed = agent_targets.register_kimi(config_file, Path(venv_python), shim)
+            elif target_id == "antigravity":
+                changed = agent_targets.register_antigravity(
+                    config_file, Path(venv_python), shim
+                )
+            if changed:
+                print(f"[修复] {meta['label']} Hook 注册已收敛为每事件 1 条。")
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"[提示] {target_id} Hook 自动修复跳过：{exc}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,6 +159,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--modify", action="store_true", help="跳过交互菜单，直接修改现有配置")
     parser.add_argument("--yes", action="store_true", help="跳过交互菜单的 y/Y 确认")
     parser.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
+    parser.add_argument(
+        "--skip-browser",
+        action="store_true",
+        help="跳过 Playwright/Chromium 浏览器下载（弱网或 Windows 极速安装推荐，核心功能不受影响）",
+    )
     parser.add_argument("--menu", action="store_true", help="使用终端安装与配置菜单")
     parser.add_argument(
         "--adaptive-voice-source",
@@ -205,59 +228,53 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[修改] 检测到现有配置，安装器只更新文件，不会重置审查官/Fusion：{config_path}")
         else:
             print("[初始化] 首次安装：安装文件后在新页面完成配置。")
+        if args.skip_browser:
+            os.environ["AGENTRELAY_SKIP_BROWSER"] = "1"
         install.ensure_web_environment()
         if not skip_install:
             install.validate_publish_tree()
             install.check_base_environment()
             install.ensure_virtualenv()
             install.install_dependencies()
-            install.install_and_verify_chromium()
+            try:
+                install.install_and_verify_chromium()
+            except RuntimeError as exc:
+                print(
+                    f"[警告] Chromium 安装或验证未完成（{exc}），已降级继续；核心 Hook/Skill/API/MCP 仍可正常使用。",
+                    file=sys.stderr,
+                )
             targets = [value.strip() for value in args.targets.split(",") if value.strip()]
+            config, save_config = install._load_local_config()
             if targets:
-                install.install_files(include_hooks="codex" in targets)
-                if "codex" in targets:
-                    install.merge_hooks_json()
-                from scripts import skill_catalog
-
-                catalog = install.load_install_skill_catalog(targets)
-                skills = skill_catalog.selection_from_cli(
-                    catalog, args.skills, args.no_skills
-                )
-                if not args.skip_agent_install:
-                    results, errors = install.apply_agent_targets(targets, skills)
-                    install.print_verify_results(results, errors)
-                    if errors:
-                        print(
-                            "[提示] 部分 Agent/Skill 未安装成功，但基础文件和配置页仍可继续；"
-                            "可在新页面中查看状态。",
-                            file=sys.stderr,
-                        )
-                config, save_config = install._load_local_config()
-                config["install_targets"] = targets
-                config["install_skills"] = skills
-                save_config(config, install.CODEX_HOME)
+                effective_targets = targets
             else:
-                install.install_files()
+                saved_targets = [
+                    str(item).strip()
+                    for item in (config.get("install_targets") or [])
+                    if isinstance(item, str) and item.strip()
+                ]
+                effective_targets = saved_targets or ["codex"]
+            install.install_files(include_hooks="codex" in effective_targets)
+            if "codex" in effective_targets:
                 install.merge_hooks_json()
-                from scripts import skill_catalog
+            from scripts import skill_catalog
 
-                catalog = install.load_install_skill_catalog(["codex"])
-                skills = skill_catalog.selection_from_cli(
-                    catalog, args.skills, args.no_skills
-                )
-                if not args.skip_agent_install:
-                    results, errors = install.apply_agent_targets(["codex"], skills)
-                    install.print_verify_results(results, errors)
-                    if errors:
-                        print(
-                            "[提示] 部分 Agent/Skill 未安装成功，但基础文件和配置页仍可继续；"
-                            "可在新页面中查看状态。",
-                            file=sys.stderr,
-                        )
-                config, save_config = install._load_local_config()
-                config["install_targets"] = ["codex"]
-                config["install_skills"] = skills
-                save_config(config, install.CODEX_HOME)
+            catalog = install.load_install_skill_catalog(effective_targets)
+            skills = skill_catalog.selection_from_cli(
+                catalog, args.skills, args.no_skills
+            )
+            if not args.skip_agent_install:
+                results, errors = install.apply_agent_targets(effective_targets, skills)
+                install.print_verify_results(results, errors)
+                if errors:
+                    print(
+                        "[提示] 部分 Agent/Skill 未安装成功，但基础文件和配置页仍可继续；"
+                        "可在新页面中查看状态。",
+                        file=sys.stderr,
+                    )
+            config["install_targets"] = effective_targets
+            config["install_skills"] = skills
+            save_config(config, install.CODEX_HOME)
         _repair_hook_registrations(install)
         if args.install_daemon or args.register_daemon:
             os.environ["AGENTRELAY_INSTALL_DAEMON"] = "1"
@@ -272,8 +289,12 @@ def main(argv: list[str] | None = None) -> int:
         from scripts.new_config_server import run_configurator
 
         opener = (lambda _url: None) if args.no_browser else webbrowser.open
+        start_wizard = choice == "init" or not has_config
         run_configurator(
-            home=install.CODEX_HOME, opener=opener, config_mode=config_mode
+            home=install.CODEX_HOME,
+            opener=opener,
+            config_mode=config_mode,
+            wizard=start_wizard,
         )
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         print(f"[错误] 新配置页无法启动：{exc}", file=sys.stderr)

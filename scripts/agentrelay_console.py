@@ -324,7 +324,11 @@ def main(argv=None) -> int:
         action = actions.add_parser(name)
         _add_card_style_argument(action)
         action.add_argument("task_id")
-    commander = sub.add_parser("commander", help="run dynamic 1-5 role Commander")
+    commander = sub.add_parser(
+        "commander",
+        aliases=["commander-start"],
+        help="run dynamic 1-5 role Commander",
+    )
     commander.add_argument("task_id")
     commander.add_argument("request")
     commander.add_argument("--workspace", required=True)
@@ -352,7 +356,7 @@ def main(argv=None) -> int:
         if args.as_json:
             return _emit(result, True)
         return _emit(result.get("summary", result), False)
-    if args.command == "commander":
+    if args.command in {"commander", "commander-start"}:
         if os.environ.get("AGENTRELAY_COMMANDER_CHILD") == "1":
             message = "COMMANDER_RECURSION_DENIED: 子 Agent 不能再次启动 Commander"
             if args.as_json:

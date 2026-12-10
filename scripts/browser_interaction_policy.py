@@ -62,6 +62,11 @@ READONLY_TEXT_COMMANDS = {
     "find", "grep", "head", "jq", "less", "ls", "more", "printf", "rg",
     "sed", "sort", "stat", "tail", "tr", "uniq", "wc",
 }
+DATA_ONLY_COMMANDS = READONLY_TEXT_COMMANDS | {"tee"}
+HEREDOC_EXEC_COMMANDS = {
+    "python", "python-c", "node", "nodejs", "deno", "bun",
+    "shell", "shell-c", "sh", "bash", "zsh", "pwsh", "powershell",
+}
 SHELL_WRAPPERS = {
     "builtin", "command", "env", "exec", "nice", "sudo", "time",
 }
@@ -285,6 +290,57 @@ def _readonly_text_segment(segment: str) -> bool:
     return name in READONLY_TEXT_COMMANDS
 
 
+def _browser_command_payloads(command: str) -> list[str]:
+    """Return executable payloads for browser detection, dropping file-write heredocs.
+
+    Commands like `cat > /tmp/shots.mjs <<'EOF' ... EOF` or `tee ... <<'EOF'`
+    only write a script file and do not launch a browser yet, whereas
+    `python3 - <<'EOF' ... EOF` or `node - <<'EOF' ... EOF` execute their
+    heredoc body immediately.
+    """
+    lines = command.split("\n")
+    kept_lines: list[str] = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        heredocs = list(HEREDOC_START.finditer(line))
+        if not heredocs:
+            kept_lines.append(line)
+            continue
+        prefix_segments = _segments(line[:heredocs[0].start()])
+        target_segment = prefix_segments[-1] if prefix_segments else line
+        name, _, _ = _leading_command(target_segment)
+        keep_body = name in HEREDOC_EXEC_COMMANDS
+        if name not in DATA_ONLY_COMMANDS:
+            kept_lines.append(line)
+        elif len(prefix_segments) > 1:
+            kept_lines.append(" && ".join(prefix_segments[:-1]))
+        for match in heredocs:
+            terminator = match.group(2)
+            while index < len(lines):
+                body_line = lines[index]
+                index += 1
+                if body_line.strip() == terminator:
+                    break
+                if keep_body:
+                    kept_lines.append(body_line)
+    cleaned = "\n".join(kept_lines)
+    payloads: list[str] = []
+    for segment in _segments(cleaned):
+        name, argv, _ = _leading_command(segment)
+        if name in {"python-c", "shell-c"} and argv:
+            payloads.append(argv[0])
+        elif name in DATA_ONLY_COMMANDS:
+            continue
+        else:
+            payloads.append(segment)
+    return payloads
+
+
 def _data_first_payloads(command: str) -> list[str]:
     """Return only the strings a shell would truly execute."""
     cleaned = _strip_comments(_strip_heredocs(command))
@@ -293,7 +349,7 @@ def _data_first_payloads(command: str) -> list[str]:
         name, argv, _ = _leading_command(segment)
         if name in {"python-c", "shell-c"} and argv:
             payloads.append(argv[0])
-        elif name in READONLY_TEXT_COMMANDS:
+        elif name in DATA_ONLY_COMMANDS:
             continue
         else:
             payloads.append(segment)
@@ -595,9 +651,10 @@ def _described_workflow_actions(
     if details["workflow_path"] is not None:
         return list(details["workflow_actions"])
     command = _command_text(tool_input)
+    executable = "\n".join(_browser_command_payloads(command))
     return [
         {"step": index, "action": "playwright", "selector": ""}
-        for index, _ in enumerate(PLAYWRIGHT_MUTATION.finditer(command), 1)
+        for index, _ in enumerate(PLAYWRIGHT_MUTATION.finditer(executable), 1)
     ]
 
 
@@ -677,11 +734,12 @@ def interaction_request(tool_name: Any, tool_input: Any) -> dict[str, Any] | Non
     action = _action_value(tool_input)
     direct = any(marker in normalized_tool for marker in DIRECT_TOOL_MARKERS)
     direct = direct or _pointer_invocation(command)
+    browser_payloads = _browser_command_payloads(command)
     browser = any(marker in normalized_tool for marker in BROWSER_TOOL_MARKERS)
     browser = (
         browser
         or _invokes_browse_script(command)
-        or bool(BROWSER_COMMAND.search(command))
+        or any(BROWSER_COMMAND.search(payload) for payload in browser_payloads)
     )
     if direct and action and action not in POINTER_ACTIONS:
         direct = False

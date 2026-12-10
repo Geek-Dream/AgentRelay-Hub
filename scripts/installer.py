@@ -97,6 +97,7 @@ SCRIPT_FILES = (
     "orchestrator_core.py",
     "agentrelay_daemon.py",
     "agentrelay_console.py",
+    "agentrelay_mcp.py",
     "commander_provider_call.py",
     "commander_provider_pool.py",
     "task_monitor.py",
@@ -154,6 +155,7 @@ REFERENCE_FILES = (
     "confirmation-card.md",
     "red-green-review.md",
     "agent-messages.md",
+    "advanced-rules.md",
 )
 TRACKED_EVENTS = (
     "SessionStart",
@@ -663,12 +665,30 @@ def adaptive_voice_source() -> Path | None:
     return Path(value).expanduser() if value else None
 
 
+def _ensure_shared_hook_files() -> None:
+    """保证非 Codex 宿主也能找到共享主 Hook 与 Tracker，不改写 Codex hooks.json。"""
+    required = [
+        TARGET_HOOKS / filename
+        for filename in hook_files_for_platform()
+    ]
+    if all(path.is_file() for path in required):
+        return
+    for filename in hook_files_for_platform():
+        source = PROJECT_ROOT / "hooks" / filename
+        destination = TARGET_HOOKS / filename
+        install_managed_file(source, destination)
+        if os.name != "nt" and filename.endswith(".sh"):
+            destination.chmod(destination.stat().st_mode | 0o111)
+
+
 def _apply_agent_targets_loop(
     target_ids: list[str],
     skill_ids: list[str],
     catalog: dict,
     archive_source: Path | None = None,
     voice_source: Path | None = None,
+    official_error: str = "",
+    official_skill_ids: set[str] | None = None,
 ) -> tuple[dict, dict]:
     try:
         from scripts import agent_targets as at
@@ -683,6 +703,9 @@ def _apply_agent_targets_loop(
     registry = at.agent_targets()
     results: dict[str, list[dict]] = {}
     errors: dict[str, str] = {}
+    official_set = set(official_skill_ids or ())
+    if any(tid in registry and tid != "codex" for tid in target_ids):
+        _ensure_shared_hook_files()
     for target_id in target_ids:
         meta = registry.get(target_id)
         if meta is None:
@@ -741,6 +764,11 @@ def _apply_agent_targets_loop(
                     Path(fusion_meta["skill_dir"]) / "scripts" / "agent_fusion.py",
                 )
                 print(f"[{'生成' if changed else '保留'}] {meta['config_path']}")
+            elif target_id == "antigravity":
+                changed = at.register_antigravity(
+                    Path(meta["config_path"]), VENV_PYTHON, shim_path
+                )
+                print(f"[{'安装' if changed else '保留'}] {meta['config_path']}")
             checks = at.verify_target(
                 target_id, meta, VENV_PYTHON,
                 TARGET_HOOKS / "agent_relay_hook.py",
@@ -750,6 +778,17 @@ def _apply_agent_targets_loop(
             )
             for skill_id in skill_ids:
                 if skill_id == "adaptive-voice" and voice_source is not None:
+                    continue
+                if official_error and skill_id in official_set:
+                    checks.append({
+                        "name": f"官方 Skill：{skill_id}",
+                        "ok": False,
+                        "detail": official_error,
+                        "reason": (
+                            "官方 Skill 下载或校验失败；核心 Hook 与本地 Skill 已继续安装，"
+                            "网络恢复后可重新安装官方 Skill"
+                        ),
+                    })
                     continue
                 destination = at.install_catalog_skill_to(
                     meta,
@@ -843,28 +882,28 @@ def apply_agent_targets(
     with tempfile.TemporaryDirectory(
         prefix="agentrelay-official-skills-"
     ) as directory:
+        archive_source: Path | None = None
+        official_error = ""
         try:
             archive_source = skill_catalog.download_official_archive(
                 Path(directory) / "anthropics-skills.tar.gz"
             )
-        except skill_catalog.CatalogError as exc:
-            detail = f"官方 Skill 下载失败：{exc}"
-            return {}, {target_id: detail for target_id in target_ids}
-        try:
             for skill_id in official_skill_ids:
                 with skill_catalog.official_skill_source(
                     skill_id, archive_source=archive_source
                 ):
                     pass
         except skill_catalog.CatalogError as exc:
-            detail = f"官方 Skill 校验失败：{exc}"
-            return {}, {target_id: detail for target_id in target_ids}
+            archive_source = None
+            official_error = f"官方 Skill 下载或校验失败：{exc}"
         return _apply_agent_targets_loop(
             target_ids,
             skill_ids,
             catalog,
             archive_source=archive_source,
             voice_source=voice_source,
+            official_error=official_error,
+            official_skill_ids=set(official_skill_ids),
         )
 
 
@@ -901,22 +940,75 @@ def ensure_virtualenv() -> None:
     print(f"[正常] 虚拟环境 Python：{VENV_PYTHON}")
 
 
-def install_dependencies() -> None:
+CORE_REQUIREMENTS = ("cryptography>=41.0", "pyyaml>=6.0")
+OPTIONAL_BROWSER_REQUIREMENTS = ("playwright>=1.40", "pillow>=10.0")
+
+
+def _pip_install(args: list[str], description: str) -> tuple[bool, str]:
+    """执行 pip 安装；使用 --prefer-binary 避免 Windows 缺少 C 编译器时源码编译失败。"""
+    command = [
+        str(VENV_PYTHON),
+        *PYTHON_UTF8_ARGS,
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        "--prefer-binary",
+        "--retries",
+        "3",
+        "--timeout",
+        "60",
+        *args,
+    ]
+    print(f"[执行] {description}")
+    sys.stdout.flush()
+    try:
+        result = subprocess.run(command, check=False)
+    except OSError as exc:
+        return False, f"无法执行 {description}：{exc}"
+    if result.returncode != 0:
+        return False, f"{description} 失败，退出码：{result.returncode}"
+    return True, ""
+
+
+def _pip_mirror_hint() -> str:
+    if os.name == "nt":
+        return (
+            "提示（Windows PowerShell）：如访问 PyPI 超时，可先设置镜像源再重试：\n"
+            '  $env:PIP_INDEX_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"\n'
+            "  py install.py --skip-browser"
+        )
+    return (
+        "提示（macOS/Linux）：如访问 PyPI 超时，可先设置镜像源再重试：\n"
+        '  export PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"\n'
+        "  python3 install.py --skip-browser"
+    )
+
+
+def install_dependencies(*, skip_browser: bool = False) -> None:
     if not REQUIREMENTS.is_file():
         raise InstallError(f"缺少依赖文件：{REQUIREMENTS}")
-    run_checked(
-        [
-            str(VENV_PYTHON),
-            *PYTHON_UTF8_ARGS,
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "-r",
-            str(REQUIREMENTS),
-        ],
-        "在 AgentRelay 虚拟环境中安装 Python 依赖",
-    )
+    skip_optional = skip_browser or os.environ.get("AGENTRELAY_SKIP_BROWSER", "").strip().lower() in {"1", "true", "yes"}
+    if skip_optional:
+        ok, err = _pip_install(list(CORE_REQUIREMENTS), "安装 AgentRelay 核心 Python 依赖")
+        if not ok:
+            raise InstallError(f"{err}\n{_pip_mirror_hint()}")
+    else:
+        ok, err = _pip_install(["-r", str(REQUIREMENTS)], "在 AgentRelay 虚拟环境中安装 Python 依赖")
+        if not ok:
+            print(f"[警告] 完整依赖安装未通过（{err}），正在回退为核心依赖 + 可选浏览器依赖分层安装…", file=sys.stderr)
+            core_ok, core_err = _pip_install(list(CORE_REQUIREMENTS), "安装核心依赖（cryptography / pyyaml）")
+            if not core_ok:
+                raise InstallError(f"{core_err}\n{_pip_mirror_hint()}")
+            opt_ok, opt_err = _pip_install(list(OPTIONAL_BROWSER_REQUIREMENTS), "安装可选浏览器依赖（playwright / pillow）")
+            if not opt_ok:
+                print(
+                    f"[提示] 可选浏览器依赖暂未装上（{opt_err}）。\n"
+                    "  核心 Hook、Skill、MCP、API/本地模型和跨 Agent 协作均不受影响；"
+                    "仅网页模型和截图验收需要 Playwright，后续可随时重试补装。\n"
+                    f"{_pip_mirror_hint()}",
+                    file=sys.stderr,
+                )
     site_packages = (
         VENV_DIR / "Lib" / "site-packages"
         if os.name == "nt"
@@ -1090,14 +1182,17 @@ COMMANDER_AGENT_CHOICES = (
     ("opencode", "OpenCode"),
     ("hermes", "Hermes"),
     ("kimi", "Kimi Code"),
+    ("antigravity", "Antigravity"),
 )
 
 
 def detected_executables() -> list[dict]:
     """List the CLI agents Commander can actually drive on this machine."""
+    binary_map = {"antigravity": "agy"}
     rows = []
     for agent, label in COMMANDER_AGENT_CHOICES:
-        resolved = shutil.which(agent)
+        binary = binary_map.get(agent, agent)
+        resolved = shutil.which(binary)
         rows.append({
             "agent": agent,
             "label": label,
@@ -1963,20 +2058,40 @@ def initialize_configuration(
     print("基础配置已加密保存。")
 
 
-def install_and_verify_chromium() -> None:
+def install_and_verify_chromium(*, optional: bool = False) -> bool:
     """安装并确认 headed 登录所需的完整 Chromium 可执行文件。"""
+    if os.environ.get("AGENTRELAY_SKIP_BROWSER", "").strip().lower() in {"1", "true", "yes"}:
+        print("[跳过] 已设置跳过 Playwright Chromium 下载（核心 Hook/Skill/API/MCP 均不受影响）。")
+        return False
 
-    run_checked(
-        [
-            str(VENV_PYTHON),
-            *PYTHON_UTF8_ARGS,
-            "-m",
-            "playwright",
-            "install",
-            "chromium",
-        ],
-        "安装 Playwright Chromium",
-    )
+    try:
+        run_checked(
+            [
+                str(VENV_PYTHON),
+                *PYTHON_UTF8_ARGS,
+                "-m",
+                "playwright",
+                "install",
+                "chromium",
+            ],
+            "安装 Playwright Chromium",
+        )
+    except InstallError as exc:
+        if optional:
+            mirror_hint = (
+                'Windows PowerShell 可先设 `$env:PLAYWRIGHT_DOWNLOAD_HOST="https://npmmirror.com/mirrors/playwright"`'
+                if os.name == "nt"
+                else 'macOS/Linux 可先设 `export PLAYWRIGHT_DOWNLOAD_HOST="https://npmmirror.com/mirrors/playwright"`'
+            )
+            print(
+                f"[警告] Playwright Chromium 下载未成功（{exc}），已降级跳过。\n"
+                "  核心 Hook、Skill、MCP、API/本地子模型和跨 Agent 协作均不受影响；\n"
+                f"  如需网页模型或页面截图验收，{mirror_hint}，再运行 "
+                f"`{build_command([VENV_PYTHON, '-m', 'playwright', 'install', 'chromium'])}` 补装。",
+                file=sys.stderr,
+            )
+            return False
+        raise
 
     probe = (
         "from pathlib import Path; "
@@ -1998,8 +2113,15 @@ def install_and_verify_chromium() -> None:
     browser_path = result.stdout.strip().splitlines()
     if result.returncode != 0 or not browser_path:
         detail = result.stderr.strip() or "未找到 Chromium 可执行文件"
+        if optional:
+            print(
+                f"[警告] Chromium 验证未通过（{detail}），已降级跳过（仅影响网页模型与截图验收）。",
+                file=sys.stderr,
+            )
+            return False
         raise InstallError(f"Chromium 完整浏览器验证失败：{detail}")
     print(f"[正常] 完整 Chromium：{browser_path[-1]}")
+    return True
 
 
 def print_next_steps() -> None:
@@ -2012,7 +2134,7 @@ def print_next_steps() -> None:
         f"{build_command([VENV_PYTHON, *PYTHON_UTF8_ARGS, login])}"
     )
     print("     请在浏览器中手动登录，并完成人机验证/CAPTCHA。")
-    print("  2. 重启使用了 AgentRelay 的 Agent（Codex / Claude / Pi / Hermes），")
+    print("  2. 重启使用了 AgentRelay 的 Agent（Codex / Claude / Pi / Hermes / Kimi / Antigravity），")
     print("     使其重新加载 Hook 配置。")
 
 

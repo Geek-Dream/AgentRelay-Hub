@@ -45,7 +45,15 @@ SOURCE_SUFFIXES = {
     ".json", ".toml", ".yaml", ".yml", ".go", ".rs", ".java", ".kt", ".cpp", ".c", ".h",
     ".sql", ".sh", ".md", ".tsx", ".prisma", ".graphql",
 }
-EXCLUDED_PARTS = {".git", "node_modules", "__pycache__", "dist", "build", ".agentrelay", "runtime"}
+EXCLUDED_PARTS = {
+    ".git", "node_modules", "__pycache__", "dist", "build", ".agentrelay", "runtime",
+    ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".cache", ".next",
+    ".nuxt", ".turbo", ".parcel-cache", "target", "coverage", ".idea", ".gradle",
+}
+MAX_FULL_HASH_BYTES = 2 * 1024 * 1024  # 2 MiB: 超过此大小改用元数据指纹，避免 Hook 吃光内存
+MAX_WORKTREE_SCAN_FILES = 2000
+MAX_FINGERPRINT_SECONDS = 1.5
+GIT_STATUS_TIMEOUT_SECONDS = 2.5
 COMPLETION_CLAIM_PATTERNS = (
     r"已(?:经)?(?:完成|修复|解决|实现|处理|更新|修改)(?:了)?",
     r"(?:修复|实现|开发|处理)(?:已经|已)?完成",
@@ -169,20 +177,107 @@ def write_state(home: Path, session_id: str, state: dict[str, Any]) -> None:
         write_state_unlocked(path, state)
 
 
+def _shared_non_project_roots() -> set[Path]:
+    """返回不可全盘递归哈希的系统共享目录（兼容 macOS / Linux / Windows）。"""
+    candidates: list[Path] = []
+    for raw in (
+        tempfile.gettempdir(),
+        os.environ.get("TMPDIR", ""),
+        os.environ.get("TEMP", ""),
+        os.environ.get("TMP", ""),
+    ):
+        if raw and str(raw).strip():
+            candidates.append(Path(raw))
+    try:
+        candidates.append(Path.home())
+    except OSError:
+        pass
+    if os.name == "nt":
+        win_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        candidates.append(Path(win_root) / "Temp")
+    else:
+        candidates.extend((Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"), Path("/private/var/tmp")))
+    roots: set[Path] = set()
+    for item in candidates:
+        try:
+            roots.add(item.expanduser().resolve())
+        except OSError:
+            continue
+    return roots
+
+
+def _is_shared_non_project_root(workspace: Path) -> bool:
+    """仅当 workspace 直接等于系统临时根目录、用户主目录或磁盘根目录时返回 True。"""
+    try:
+        resolved = workspace.expanduser().resolve()
+    except OSError:
+        return False
+    if resolved == resolved.parent:
+        return True
+    return resolved in _shared_non_project_roots()
+
+
 def _file_fingerprint(path: Path) -> dict[str, Any]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return {"sha256": "", "missing": True}
     if not path.is_file():
         return {"sha256": "", "missing": True}
+    if stat.st_size > MAX_FULL_HASH_BYTES:
+        # 大文件（如 docx / 图片 / 打包产物 / 视频）绝不整份 read_bytes()，改用轻量元数据指纹
+        return {
+            "sha256": f"large:{stat.st_size}:{stat.st_mtime_ns}",
+            "missing": False,
+        }
     try:
-        return {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "missing": False}
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        return {"sha256": hasher.hexdigest(), "missing": False}
     except OSError:
         return {"sha256": "", "missing": False, "unreadable": True}
 
 
+def _tracked_files_fingerprint(workspace: Path, files: Iterable[str]) -> str:
+    """共享系统目录（如 /tmp、%TEMP%）仅针对当前任务涉及的文件算指纹，绝不全盘递归。"""
+    digest = hashlib.sha256()
+    digest.update(b"shared-root:")
+    digest.update(str(workspace).encode("utf-8", "surrogateescape"))
+    normalized: list[Path] = []
+    seen: set[str] = set()
+    for raw in files or ():
+        if not raw:
+            continue
+        candidate = Path(str(raw)).expanduser()
+        try:
+            resolved = candidate.resolve() if candidate.is_absolute() else (workspace / candidate).resolve()
+        except OSError:
+            continue
+        key = str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(resolved)
+    for path in sorted(normalized, key=lambda item: str(item)):
+        digest.update(str(path).encode("utf-8", "surrogateescape"))
+        digest.update(json.dumps(_file_fingerprint(path), sort_keys=True).encode("utf-8"))
+    return digest.hexdigest()
+
+
 def workspace_fingerprint(workspace: Path, files: Iterable[str]) -> str:
     """Bind audit to the real worktree, not only the agent's selected files."""
+    deadline = time.monotonic() + MAX_FINGERPRINT_SECONDS
+    if _is_shared_non_project_root(workspace):
+        return _tracked_files_fingerprint(workspace, files)
     try:
         result = subprocess.run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                                cwd=workspace, capture_output=True, timeout=5, check=False)
+                                cwd=workspace, capture_output=True,
+                                timeout=GIT_STATUS_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.SubprocessError):
         result = None
     if result is not None and result.returncode == 0:
@@ -195,12 +290,13 @@ def workspace_fingerprint(workspace: Path, files: Iterable[str]) -> str:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=5,
+                timeout=GIT_STATUS_TIMEOUT_SECONDS,
                 check=False,
             )
             digest.update(tree.stdout.encode("utf-8"))
         except (OSError, subprocess.SubprocessError):
             pass
+        hashed_count = 0
         for entry in result.stdout.decode("utf-8", "surrogateescape").split("\0"):
             if len(entry) < 4:
                 continue
@@ -214,18 +310,38 @@ def workspace_fingerprint(workspace: Path, files: Iterable[str]) -> str:
                 is_file = False
             if is_file:
                 digest.update(relative.encode("utf-8", "surrogateescape"))
-                digest.update(_file_fingerprint(path)["sha256"].encode("ascii"))
+                if hashed_count < MAX_WORKTREE_SCAN_FILES and time.monotonic() < deadline:
+                    digest.update(_file_fingerprint(path)["sha256"].encode("ascii"))
+                    hashed_count += 1
+                else:
+                    try:
+                        stat = path.stat()
+                        digest.update(f"meta:{stat.st_size}:{stat.st_mtime_ns}".encode("ascii"))
+                    except OSError:
+                        digest.update(b"missing")
         return digest.hexdigest()
     digest = hashlib.sha256()
+    scanned = 0
+    truncated = False
     for root, directories, filenames in os.walk(workspace, topdown=True, onerror=lambda _error: None):
         directories[:] = sorted(name for name in directories if name not in EXCLUDED_PARTS)
         for filename in sorted(filenames):
+            if scanned >= MAX_WORKTREE_SCAN_FILES or time.monotonic() >= deadline:
+                truncated = True
+                directories[:] = []
+                break
             path = Path(root) / filename
             relative = path.relative_to(workspace)
             if any(part in EXCLUDED_PARTS for part in relative.parts):
                 continue
             digest.update(relative.as_posix().encode("utf-8"))
             digest.update(json.dumps(_file_fingerprint(path), sort_keys=True).encode("utf-8"))
+            scanned += 1
+        if truncated:
+            break
+    if truncated:
+        digest.update(b"::truncated::")
+        digest.update(_tracked_files_fingerprint(workspace, files).encode("ascii"))
     return digest.hexdigest()
 
 

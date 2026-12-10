@@ -924,9 +924,17 @@ class HookGateTests(unittest.TestCase):
         allowed = self.run_hook(payload)
         self.assert_hook_ok(allowed)
         self.assertEqual(allowed.stdout, "")
+        # 同会话内已确认后台无感只读后自动复用，不再反复打断；切到前台仍需重新确认。
         repeated = self.run_hook(payload)
+        self.assert_hook_ok(repeated)
+        self.assertEqual(repeated.stdout, "")
+        foreground = self.run_hook(self.payload(
+            "browser-mode-required", "PreToolUse", tool_name="exec_command",
+            tool_input={"cmd": "python browse.py --interaction-mode foreground scrape https://example.com"},
+            tool_use_id="browser-fg-switch",
+        ))
         self.assertEqual(
-            json.loads(repeated.stdout)["hookSpecificOutput"]["permissionDecision"],
+            json.loads(foreground.stdout)["hookSpecificOutput"]["permissionDecision"],
             "deny",
         )
 
@@ -1035,10 +1043,23 @@ class HookGateTests(unittest.TestCase):
         self.assert_hook_ok(allowed)
         self.assertEqual(allowed.stdout, "")
 
-        # 6. 第二次相同调用必须重新拒绝（一次性）
+        # 6. 同会话后台只读复用放行；但切到前台仍必须重新确认
         repeated = self.run_hook(browser_payload)
+        self.assert_hook_ok(repeated)
+        self.assertEqual(repeated.stdout, "")
+        foreground = self.run_hook(self.payload(
+            session, "PreToolUse", tool_name="Bash",
+            tool_input={
+                "command": (
+                    '"python" "browse.py" '
+                    '--interaction-mode foreground '
+                    'scrape http://localhost:5181/test/ --selector body'
+                ),
+            },
+            tool_use_id="mixed-browser-fg",
+        ))
         self.assertEqual(
-            json.loads(repeated.stdout)["hookSpecificOutput"]["permissionDecision"],
+            json.loads(foreground.stdout)["hookSpecificOutput"]["permissionDecision"],
             "deny",
         )
 

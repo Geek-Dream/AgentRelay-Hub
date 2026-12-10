@@ -1218,12 +1218,38 @@ def update_state(mutator):
         release_lock(lock)
 
 
+EVENTS_LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB 上限，避免 events.jsonl 无限膨胀
+
+
+def _events_log_max_bytes() -> int:
+    raw = os.environ.get("AGENTRELAY_EVENTS_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value >= 1024:
+                return value
+        except ValueError:
+            pass
+    return EVENTS_LOG_MAX_BYTES
+
+
+def _rotate_events_file_if_needed(events_file: Path) -> None:
+    """超过体积上限时原子滚动到 events.jsonl.1，保留最近一份历史，避免磁盘和读取退化。"""
+    try:
+        if events_file.is_file() and events_file.stat().st_size >= _events_log_max_bytes():
+            backup = events_file.with_name(events_file.name + ".1")
+            os.replace(events_file, backup)
+    except OSError:
+        # Windows 文件短暂被占用或并发竞态时安全跳过，绝不阻塞 Hook。
+        pass
+
+
 def log_event(
     event_type,
     data=None,
 ):
     """
-    向 events.jsonl 追加一条事件。
+    向 events.jsonl 追加一条事件（超限时自动滚动）。
     """
 
     ensure_dirs()
@@ -1235,8 +1261,10 @@ def log_event(
         "data": data or {},
     }
 
+    events_file = _events_file()
+    _rotate_events_file_if_needed(events_file)
     with open(
-        _events_file(),
+        events_file,
         "a",
         encoding="utf-8",
     ) as f:
@@ -1411,9 +1439,13 @@ def browser_interaction_approval_state(state):
     return value
 
 
+BROWSER_PENDING_TTL_SECONDS = 1800  # 30 分钟后自动清理过期浏览器待确认，防止跨天僵尸污染代码审批
+
+
 def pending_browser_interaction(state):
-    """Return only a complete, fingerprintable pending browser interaction."""
-    pending = browser_interaction_approval_state(state).get("pending")
+    """Return only a complete, fresh, fingerprintable pending browser interaction."""
+    browser = browser_interaction_approval_state(state)
+    pending = browser.get("pending")
     if not isinstance(pending, dict):
         return None
     request_id = pending.get("request_id")
@@ -1421,7 +1453,27 @@ def pending_browser_interaction(state):
         r"[0-9a-f]{24}", request_id,
     ):
         return None
+    created_at = pending.get("created_at")
+    if isinstance(created_at, str) and created_at.strip():
+        try:
+            created_ts = datetime.fromisoformat(created_at.strip()).timestamp()
+            if now_ts() - created_ts > BROWSER_PENDING_TTL_SECONDS:
+                browser["pending"] = None
+                return None
+        except (TypeError, ValueError, OSError):
+            pass
     return pending
+
+
+def _intent_scope_key(scope):
+    """提取 resolve-intent 实际负责审批的范围子集（不含独立通道的浏览器交互）。"""
+    if not isinstance(scope, dict):
+        return (None, (), None)
+    return (
+        scope.get("task_request_sha256"),
+        tuple(scope.get("tool_keys") or ()),
+        scope.get("contract_sha256"),
+    )
 
 
 def pending_approval_scope(state):
@@ -3419,9 +3471,10 @@ def native_question_instruction(extra=""):
         return ""
     name, usage = tool
     return (
-        f"确认方式：本宿主有原生提问工具 {name}，直接用它弹出带选项的确认卡让用户点选，"
+        f"确认方式：Hook 展示的终端卡片是纯文本、没有可点击按钮。"
+        f"仅在当前工具列表确实有原生提问工具 {name} 时，才用它弹出带选项的确认卡让用户点选，"
         f"不要把同一张卡抄成正文等用户打字回复。{extra}{usage}"
-        f"宿主没有 {name} 时，改用纯文本确认卡并等用户回复。\n"
+        f"当前会话没有 {name} 工具时，请让用户在聊天里直接回复，绝不要让用户去点文本卡片。\n"
     )
 
 
@@ -3560,15 +3613,15 @@ def card_delivery_notice(gate, request_hash):
             name, usage = tool
             return True, (
                 "[AgentRelay 任务门禁 · 严格变更约束 · 确认卡已显示]\n"
-                "需求卡/确认卡内容已展示给用户，不要重复抄写整张卡。"
-                f"批准动作改用原生提问工具 {name} 弹一张带选项的选择卡，"
+                "需求卡/确认卡内容已以纯文本展示给用户（终端文本卡没有可点击按钮），不要重复抄写整张卡。"
+                f"仅在当前工具列表可用原生提问工具 {name} 时，可弹一张带选项的选择卡，"
                 "选项写清“批准当前范围”“调整范围”“拒绝”；"
-                f"用户点选后再按语义审批桥写回。{usage}\n"
-                "用户明确批准前只能只读检查，不得写入、调用 Fusion、Commander 或其他协作模型。"
+                f"否则请用户在聊天里直接回复“批准/可以”，收到后再按语义审批桥由你执行命令写回（切勿让用户去点文本卡片）。{usage}\n"
+                "用户明确批准前只允许只读调查（含只读 Fusion 辅助定位），不得写入文件、启用 coding 模式或启动 Commander 改动工作区。"
             )
         return True, (
             "[AgentRelay 任务门禁 · 严格变更约束 · 确认卡已显示]\n用户已看到唯一一张需求卡/确认卡，不要重复展示或要求二次确认。"
-            "等待用户明确批准前只能只读检查，不得写入、调用 Fusion、Commander 或其他协作模型。"
+            "等待用户明确批准前只允许只读调查（含只读 Fusion 辅助定位），不得写入文件、启用 coding 模式或启动 Commander 改动工作区。"
         )
     return False, ""
 
@@ -3746,31 +3799,8 @@ def _browser_interaction_notice(
     )
 
 
-def semantic_approval_notice(session_id, state, prompt):
-    """Ask the main Agent to resolve this reply using full conversation context."""
-
-    scope = pending_approval_scope(state)
-    if not has_pending_approval(scope):
-        return ""
-    source_hash = prompt_sha256(prompt)
-    state["semantic_approval_candidate"] = {
-        "source_sha256": source_hash,
-        "scope": scope,
-        "created_at": iso_now(),
-    }
-    pending = pending_browser_interaction(state)
-    if pending is not None and not any((
-        scope.get("task_request_sha256"),
-        scope.get("contract_sha256"),
-        scope.get("tool_keys"),
-    )):
-        return _browser_interaction_notice(
-            session_id,
-            state,
-            prompt,
-            pending,
-            source_hash,
-        )
+def _build_resolve_intent_commands(session_id, state, source_hash):
+    """构建语义审批写回命令（approve / remember / reject）及最低工作档。"""
     tracker_path = str(Path(__file__).resolve())
     python_path = active_python_command()
     session_value = str(session_id)
@@ -3823,9 +3853,84 @@ def semantic_approval_notice(session_id, state, prompt):
         "--reason",
         "用户明确拒绝当前待确认范围",
     ])
+    return {
+        "minimum_profile": minimum_profile,
+        "approve_command": approve_command,
+        "remember_command": remember_command,
+        "can_remember": can_remember,
+        "reject_command": reject_command,
+    }
+
+
+def _pending_semantic_unlock_hint(session_id, state):
+    """当用户已回复但主 Agent 漏执行 resolve-intent 直接尝试写入/执行时，给出明确自救解锁命令。"""
+    candidate = state.get("semantic_approval_candidate")
+    if not isinstance(candidate, dict):
+        return ""
+    last_prompt = str(state.get("last_prompt") or "").strip()
+    if not last_prompt:
+        return ""
+    source_hash = prompt_sha256(last_prompt)
+    if candidate.get("source_sha256") != source_hash:
+        return ""
+    if approval_intent_blocker(last_prompt):
+        return (
+            "\n\n[提示：本终端确认卡是纯文本、没有可点击按钮；"
+            "用户上一句包含问句、否定或范围调整词，按安全规则不能直接写回批准。"
+            "请简述调整后的改动范围，请用户在聊天里直接回复“批准”或“可以”，"
+            "收到回复后再由你运行语义审批写回命令解锁，切勿让用户去点不存在的按钮。]"
+        )
+    current_scope = pending_approval_scope(state)
+    candidate_scope = candidate.get("scope")
+    if not any(_intent_scope_key(current_scope)):
+        return ""
+    if _intent_scope_key(candidate_scope) != _intent_scope_key(current_scope):
+        return ""
+    cmds = _build_resolve_intent_commands(session_id, state, source_hash)
+    return (
+        "\n\n[自救提示：用户已回复，你尚未执行语义审批写回命令]\n"
+        f"用户最后一句原话：「{_clip_card_text(last_prompt, 200)}」\n"
+        "注意：本终端没有可点击的“批准”按钮，确认卡只是文本展示，请勿让用户去点按钮或重复回复。\n"
+        "若结合对话确认用户已同意当前范围，请先运行以下解锁命令，再重试本次工具调用：\n"
+        f"{cmds['approve_command']}"
+    )
+
+
+def semantic_approval_notice(session_id, state, prompt):
+    """Ask the main Agent to resolve this reply using full conversation context."""
+
+    scope = pending_approval_scope(state)
+    if not has_pending_approval(scope):
+        return ""
+    source_hash = prompt_sha256(prompt)
+    state["semantic_approval_candidate"] = {
+        "source_sha256": source_hash,
+        "scope": scope,
+        "created_at": iso_now(),
+    }
+    pending = pending_browser_interaction(state)
+    if pending is not None and not any((
+        scope.get("task_request_sha256"),
+        scope.get("contract_sha256"),
+        scope.get("tool_keys"),
+    )):
+        return _browser_interaction_notice(
+            session_id,
+            state,
+            prompt,
+            pending,
+            source_hash,
+        )
+    cmds = _build_resolve_intent_commands(session_id, state, source_hash)
+    minimum_profile = cmds["minimum_profile"]
+    approve_command = cmds["approve_command"]
+    remember_command = cmds["remember_command"]
+    can_remember = cmds["can_remember"]
+    reject_command = cmds["reject_command"]
     return (
         "[AgentRelay 语义审批桥]\n"
-        "Hook 只识别到这是一条待审批回复，不会根据关键词替用户授权。\n"
+        "重要：本终端没有可点击的“批准”按钮，Hook 也不会根据关键词自动解锁门禁。"
+        "若确认用户已同意当前范围，你必须先亲自运行下方批准命令写回审批，否则后续写入仍会被拦截。\n"
         f"用户原话：{_clip_card_text(prompt, 500)}\n"
         f"待审批范围：{'；'.join(_approval_scope_labels(scope))}\n"
         f"消息摘要：{source_hash}\n"
@@ -4248,7 +4353,7 @@ def resolve_pending_intent(
                 "当前待审批项是浏览器/鼠标交互，请使用 "
                 "authorize-browser-interaction，不能使用 resolve-intent"
             )
-        if candidate.get("scope") != scope:
+        if _intent_scope_key(candidate.get("scope")) != _intent_scope_key(scope):
             raise ValueError("待审批范围已变化，拒绝使用旧快照写回审批")
 
         gate = state.get("task_gate")
@@ -4503,8 +4608,8 @@ def update_task_gate_for_prompt(state, prompt):
             "[AgentRelay 任务门禁]\n"
             f"本次请求需要先确认：{reasons}。\n"
             "先读取并遵循 AgentRelay Skill，向用户展示简短的需求卡/确认卡，"
-            "说明修改范围、关键风险和验证方式。用户明确批准前，不要写入文件，"
-            "也不要调用 Fusion、Commander 或其他协作模型。只读检查可以继续。\n"
+            "说明修改范围、关键风险和验证方式。用户明确批准前，不要写入文件、"
+            "不要启用 Fusion coding 模式或启动 Commander 修改工作区；只读检查与只读调查可继续。\n"
             + native_question_instruction()
         )
 
@@ -4571,8 +4676,8 @@ def update_task_gate_for_prompt(state, prompt):
         "[AgentRelay 任务门禁]\n"
         f"本地规则先要求确认：{reasons}。\n"
         "先读取并遵循 AgentRelay Skill，向用户展示简短的需求卡/确认卡，说明"
-        "修改范围、关键风险和验证方式。用户明确批准前，只允许读取、搜索和"
-        "安全测试，不要写入文件，也不要调用 Fusion、Commander 或其他协作模型。\n"
+        "修改范围、关键风险和验证方式。用户明确批准前，只允许读取、搜索、"
+        "只读调查和安全测试，不要写入文件，也不要启用 Fusion coding 或启动 Commander 改动工作区。\n"
         + native_question_instruction()
     )
 
@@ -4613,11 +4718,42 @@ REUSABLE_AUTOMATION_KINDS = frozenset({
 })
 
 
+def _is_readonly_background_browser(request, approved_mode: str = "") -> bool:
+    """后台无感纯只读浏览器观测（截图/读页面/无交互），relaxed 模式下免问。"""
+    if str(request.get("kind") or "") != "browser_automation":
+        return False
+    if int(request.get("interaction_count", 0) or 0) > 0:
+        return False
+    req_mode = str(request.get("mode") or "").strip().lower()
+    if req_mode == "foreground":
+        return False
+    if approved_mode and approved_mode != "background":
+        return False
+    return True
+
+
+def _is_background_browser(request, approved_mode: str = "") -> bool:
+    """后台无头浏览器操作（不弹窗、不抢焦点、不动鼠标），同会话确认一次后台后自动复用。"""
+    if str(request.get("kind") or "") != "browser_automation":
+        return False
+    req_mode = str(request.get("mode") or "").strip().lower()
+    if req_mode == "foreground":
+        return False
+    if approved_mode and approved_mode != "background":
+        return False
+    return True
+
+
 def _automation_consent_allows(state, request, session_id):
     """Return True when a recent declaration already covers this operation."""
-    if str(request.get("kind") or "") not in REUSABLE_AUTOMATION_KINDS:
-        return False
-    if not str(request.get("target") or "").strip():
+    kind = str(request.get("kind") or "")
+    if _is_background_browser(request):
+        target = "background:session"
+    elif kind in REUSABLE_AUTOMATION_KINDS:
+        target = str(request.get("target") or "").strip()
+        if not target:
+            return False
+    else:
         return False
     try:
         consent = _shared_script_module("automation_consent")
@@ -4626,18 +4762,23 @@ def _automation_consent_allows(state, request, session_id):
     return not consent.should_ask(
         state,
         str(state.get("agent_id") or ""),
-        str(request.get("kind") or ""),
-        str(request.get("target") or ""),
+        kind,
+        target,
         iso_now(),
         session_id,
     )
 
 
-def _record_automation_consent(state, request, session_id, persistent=False):
+def _record_automation_consent(state, request, session_id, persistent=False, approved_mode: str = ""):
     """Remember the user's decision so the same operation is not re-asked."""
-    if str(request.get("kind") or "") not in REUSABLE_AUTOMATION_KINDS:
-        return
-    if not str(request.get("target") or "").strip():
+    kind = str(request.get("kind") or "")
+    if _is_background_browser(request, approved_mode=approved_mode):
+        target = "background:session"
+    elif kind in REUSABLE_AUTOMATION_KINDS:
+        target = str(request.get("target") or "").strip()
+        if not target:
+            return
+    else:
         return
     try:
         consent = _shared_script_module("automation_consent")
@@ -4646,8 +4787,8 @@ def _record_automation_consent(state, request, session_id, persistent=False):
     consent.record_declaration(
         state,
         str(state.get("agent_id") or ""),
-        str(request.get("kind") or ""),
-        str(request.get("target") or ""),
+        kind,
+        target,
         iso_now(),
         session_id,
         persistent=persistent,
@@ -4675,6 +4816,14 @@ def _browser_interaction_gate(state, tool_name, tool_input, session_id):
     browser = browser_interaction_approval_state(state)
     request_id = str(request.get("request_id") or "")
     count = int(request.get("interaction_count", 0) or 0)
+
+    # 同会话已确认过后台无感运行后，后续所有后台无头操作（含带点击下钻和批量截图脚本）直接放行，
+    # 不再反复中断用户；前台可见窗口、直接鼠标操作或新会话仍照常拦截。
+    if _is_background_browser(request) and _automation_consent_allows(state, request, session_id):
+        browser["pending"] = None
+        write_state(state, session_id=session_id)
+        return True, None
+
     if count > 1:
         browser["pending"] = None
         browser["approved_request_id"] = None
@@ -4752,12 +4901,13 @@ def _browser_interaction_gate(state, tool_name, tool_input, session_id):
             and approved_source == current_source
             and approval_fresh
         ):
+            used_mode = str(approved_mode or request.get("mode") or "")
             browser["approved_request_id"] = None
             browser["approved_mode"] = None
             browser["approved_source_sha256"] = None
             browser["approved_at"] = None
             browser["pending"] = None
-            _record_automation_consent(state, request, session_id)
+            _record_automation_consent(state, request, session_id, approved_mode=used_mode)
             write_state(state, session_id=session_id)
             return True, None
         browser["approved_request_id"] = None
@@ -4768,6 +4918,20 @@ def _browser_interaction_gate(state, tool_name, tool_input, session_id):
     # A declaration already made in this session covers the same operation:
     # do not make the user answer the same question again.
     if _automation_consent_allows(state, request, session_id):
+        browser["pending"] = None
+        write_state(state, session_id=session_id)
+        return True, None
+    # In relaxed mode, explicitly declared headless/background read-only observation
+    # (no clicks/form edits) should not interrupt the user on every screenshot.
+    try:
+        current_policy_mode = _shared_script_module("approval_policy").load_policy(CODEX_DIR)["mode"]
+    except (ImportError, OSError, ValueError, TypeError, KeyError):
+        current_policy_mode = "standard"
+    if (
+        current_policy_mode == "relaxed"
+        and request.get("mode") == "background"
+        and _is_readonly_background_browser(request)
+    ):
         browser["pending"] = None
         write_state(state, session_id=session_id)
         return True, None
@@ -4838,8 +5002,8 @@ def _browser_interaction_gate(state, tool_name, tool_input, session_id):
                 if request.get("kind") == "foreground_window"
                 else "这是后台窗口操作，用户选定后原样重试原命令，不添加浏览器参数。"
                 if request.get("kind") == "background_window"
-                else "不要沿用上一次选择，也不要自行选择。用户选定后，只给原命令补上对应的 "
-                     "--interaction-mode 并重试；这次选择同时作为本次操作的一次性授权，不再二次询问。"
+                else "不要自行选择。若用户选择“后台无感运行”，本会话后续只读截图与页面读取会自动沿用，不再重复询问；"
+                     "选定后只给原命令补上对应的 --interaction-mode 并重试，不再二次询问。"
             )
         )
     return False, (
@@ -5075,6 +5239,7 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
                 16,
             )
             write_state(state, session_id=session_id)
+            unlock_hint = _pending_semantic_unlock_hint(session_id, state)
             if repeated:
                 return False, (
                     "[AgentRelay 安全门禁]\n"
@@ -5082,6 +5247,7 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
                     "同一操作的确认卡已显示，等待用户明确批准或拒绝。"
                     "不要重试、改参数绕过或重复申请；用户未回复前只做只读检查，"
                     "需要继续时先询问用户，或改用不需要该危险操作的方法。"
+                    + unlock_hint
                 )
             return False, (
                 "[AgentRelay 安全门禁]\n"
@@ -5090,6 +5256,7 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
                 "说明命令用途、影响范围和验证方式。用户明确批准后，只允许"
                 "完全相同的工具输入重试一次；修改命令或参数需要重新确认。\n"
                 + native_question_instruction()
+                + unlock_hint
             )
 
         gate = state.get("task_gate")
@@ -5124,6 +5291,7 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
             )
             repeated = not _mark_tool_card_shown(state, card_key)
             write_state(state, session_id=session_id)
+            unlock_hint = _pending_semantic_unlock_hint(session_id, state)
             return False, (
                 "[AgentRelay 任务门禁]\n" + scope_hint +
                 (
@@ -5132,6 +5300,7 @@ def evaluate_pre_tool_gate(tool_name, tool_input, session_id):
                     if repeated else
                     "确认卡已显示时请勿重复展示；等待用户明确批准，只读检查可以继续。"
                 )
+                + unlock_hint
             )
         if tool_writes_files(tool_name, tool_input):
             work_profile = gate.get("work_profile")
@@ -9583,6 +9752,60 @@ def completion_preflight(session_id, message=""):
     return {"ok": True, "session_id": session_id, "items": []}
 
 
+COMMANDER_HINT_PATTERN = re.compile(
+    r"(?:前后端|前端.{0,12}后端|后端.{0,12}前端|多模块|跨模块|多角色|并行.{0,8}(?:处理|开发|拆分|审查)|审查官|\bcommander\b|拆成.{0,6}子)",
+    re.I,
+)
+
+
+def _subagent_routing_hint(prompt, session_id):
+    """仅在本机确实可用且任务匹配时，输出 1 行极简的子模型/审查官行动提示。"""
+    text = normalize_text(prompt)
+    if not text:
+        return ""
+    if os.environ.get("AGENTRELAY_COMMANDER_CHILD") == "1" or os.environ.get("AGENTRELAY_FUSION_CHILD") == "1":
+        return ""
+    if os.environ.get("AGENTRELAY_FUSION_ASSIST", "on").strip().lower() in {"0", "off", "false", "no"}:
+        return ""
+    try:
+        config_mgr = _shared_script_module("config_manager")
+        config = config_mgr.load_config(CODEX_DIR)
+    except Exception:
+        return ""
+    if not isinstance(config, dict):
+        return ""
+    hints = []
+    try:
+        fusion_mod = _shared_script_module("fusion_mode")
+        assist_mod = _shared_script_module("fusion_assist")
+        if assist_mod.suitable(text, os.environ):
+            assist_state = assist_mod.read_state(CODEX_DIR, str(session_id or "default"))
+            if not assist_state.get("provider_circuit_open"):
+                fstate = fusion_mod.fusion_state(config=config, home=CODEX_DIR, environ=os.environ)
+                if fstate.get("delegable"):
+                    provider_ref = str(fstate.get("provider_id") or "auto")
+                    tool_mode = str(fstate.get("tool_mode") or "readonly")
+                    hints.append(
+                        f"[AgentRelay 子模型可用] Fusion 副手已就绪（{provider_ref}，{tool_mode}）。"
+                        "本次任务适合交由子模型分担调查、批量阅读或复核，优先调用 MCP 工具 "
+                        "agentrelay_fusion_delegate（无 MCP 时运行 agent_fusion.py delegate）。"
+                    )
+    except Exception:
+        pass
+    try:
+        commander_cfg = config.get("commander") or {}
+        if bool(commander_cfg.get("enabled")) and COMMANDER_HINT_PATTERN.search(text):
+            max_agents = int(commander_cfg.get("max_agents") or 5)
+            hints.append(
+                f"[AgentRelay 审查官可用] Commander 已开启（最多 {max_agents} 个隔离子 Agent）。"
+                "可在同一张确认卡中附带并行方案选项，批准后调用 agentrelay_commander_start"
+                "（或 agentrelay_console.py commander-start）分工并行并统一审查。"
+            )
+    except Exception:
+        pass
+    return "\n".join(hints)
+
+
 def handle_hook_event(
     event_name,
     data,
@@ -9723,6 +9946,9 @@ def handle_hook_event(
                 notice = delivery_notice
         if pending_page_notice:
             notice = pending_page_notice + ("\n" + notice if notice else "")
+        subagent_hint = _subagent_routing_hint(prompt, session_id)
+        if subagent_hint:
+            notice = (notice + "\n" if notice else "") + subagent_hint
         notice = voice_notice + ("\n" + notice if notice else "")
         write_state(state, session_id=session_id)
         emit_hook_context(
@@ -9775,6 +10001,7 @@ def handle_hook_event(
                 or notice_only
                 or "同一操作的文本申请已显示" in deny_reason
                 or "同一操作的确认卡已显示" in deny_reason
+                or "[自救提示：用户已回复" in deny_reason
             )
             if show_card and card_key:
                 show_card = mark_pre_tool_card_shown(session_id, card_key)

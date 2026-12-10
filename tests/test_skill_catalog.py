@@ -1210,7 +1210,7 @@ class InstallerIntegrationTests(unittest.TestCase):
                 for check in results["codex"])
         )
 
-    def test_official_download_failure_short_circuits_before_target_changes(self):
+    def test_official_download_failure_reports_error_without_blocking_core_targets(self):
         installer = load_module(
             "skill_catalog_installer_download_failure", PROJECT_ROOT / "scripts" / "installer.py"
         )
@@ -1228,14 +1228,20 @@ class InstallerIntegrationTests(unittest.TestCase):
         ), patch.object(
             installer,
             "_apply_agent_targets_loop",
+            return_value=(
+                {"codex": [{"name": "官方 Skill：docx", "ok": False, "detail": "offline"}]},
+                {"codex": "官方 Skill：docx：offline"},
+            ),
         ) as apply_loop:
             results, errors = installer.apply_agent_targets(
                 ["codex"], ["docx"]
             )
 
-        self.assertEqual(results, {})
-        self.assertIn("官方 Skill 下载失败：offline", errors["codex"])
-        apply_loop.assert_not_called()
+        self.assertIn("codex", results)
+        self.assertIn("offline", errors["codex"])
+        apply_loop.assert_called_once()
+        self.assertIn("offline", apply_loop.call_args.kwargs["official_error"])
+        self.assertEqual(apply_loop.call_args.kwargs["official_skill_ids"], {"docx"})
 
     def test_official_archive_downloads_once_for_all_selected_skills(self):
         installer = load_module(

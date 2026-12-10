@@ -817,6 +817,29 @@ class NewInstallEntrypointTests(unittest.TestCase):
         self.assertIsNotNone(run.call_args.kwargs["opener"])
         self.assertIsNone(run.call_args.kwargs["opener"]("http://example.test"))
 
+    def test_default_init_preserves_previously_saved_install_targets(self):
+        import install
+
+        config = {"install_targets": ["codex", "claude", "antigravity"], "install_skills": []}
+        save_config = mock.Mock()
+        fake = mock.MagicMock()
+        fake.CODEX_HOME = Path("/tmp/agentrelay-test-home")
+        fake._load_local_config.return_value = (config, save_config)
+        fake.load_install_skill_catalog.return_value = {"skills": []}
+        fake.apply_agent_targets.return_value = ({}, {})
+        fake.ensure_web_environment = mock.Mock()
+        fake.configure_utf8_output = mock.Mock()
+        with mock.patch.dict(sys.modules, {"scripts.installer": fake, "installer": fake}):
+            with mock.patch("scripts.skill_catalog.selection_from_cli", return_value=[]):
+                with mock.patch("scripts.new_config_server.run_configurator"):
+                    result = install.main(["--init", "--no-browser"])
+        self.assertEqual(result, 0)
+        fake.apply_agent_targets.assert_called_once_with(
+            ["codex", "claude", "antigravity"], []
+        )
+        self.assertEqual(config["install_targets"], ["codex", "claude", "antigravity"])
+        save_config.assert_called_once_with(config, fake.CODEX_HOME)
+
 
 class LiveServerTests(unittest.TestCase):
     def test_public_probe_status_never_invents_replies(self):
