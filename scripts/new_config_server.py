@@ -285,6 +285,7 @@ def public_config(
         result["message_agents"] = []
         result["message_agents_error"] = str(exc)
     result["notifications"] = {"enabled": False, **(config.get("notifications") or {})}
+    result["voice_state"] = _voice_state(config, home)
     result["evidence"] = _activity_evidence(config, home)
     for section in _PROVIDER_SECTIONS.values():
         for item in result.get(section) or []:
@@ -342,6 +343,81 @@ def _settings(config: dict[str, Any], data: dict[str, Any]) -> None:
             target["enabled"] = bool(messages["enabled"])
         if "live_invoke" in messages:
             target["live_invoke"] = bool(messages["live_invoke"])
+    voice = data.get("voice")
+    if isinstance(voice, dict) and "mode" in voice:
+        voice_mode = _optional_module("voice_mode")
+        config["voice"] = {"mode": voice_mode.normalize_mode(voice.get("mode"), strict=True)}
+
+
+def _voice_state(config: dict[str, Any], home: Path | None) -> dict[str, Any]:
+    try:
+        voice_mode = _optional_module("voice_mode")
+        resolved_home = home or config_manager.codex_home()
+        mode = voice_mode.normalize_mode((config.get("voice") or {}).get("mode"))
+        profile_path = voice_mode.target_profile_path(resolved_home)
+        saved_text = voice_mode.profile_text(resolved_home)
+        try:
+            candidates = voice_mode.pending_candidates(resolved_home)
+        except Exception:
+            candidates = []
+        return {
+            "mode": mode,
+            "profile_path": str(profile_path),
+            "profile_text": saved_text,
+            "has_profile": bool(saved_text),
+            "pending_candidates": candidates,
+        }
+    except Exception as exc:
+        return {
+            "mode": "normal",
+            "profile_path": "",
+            "profile_text": "",
+            "has_profile": False,
+            "pending_candidates": [],
+            "error": str(exc),
+        }
+
+
+def _save_voice_profile(data: dict[str, Any], home: Path | None) -> dict[str, Any]:
+    if not data.get("consent"):
+        raise ValueError("必须先勾选“明确同意保存画像”后才能写入个人画像")
+    text = str(data.get("text") or "").strip()
+    if not text:
+        raise ValueError("画像内容不能为空")
+    voice_mode = _optional_module("voice_mode")
+    resolved_home = home or config_manager.codex_home()
+    path = voice_mode.target_profile_path(resolved_home)
+    if not text.startswith("#"):
+        text = f"{voice_mode.PROFILE_HEADER}\n\n{voice_mode.PROFILE_INTRO}\n\n## 表达风格\n{text}\n"
+    else:
+        text = text + "\n"
+    voice_mode.backup_profile(path)
+    voice_mode._atomic_write_text(path, text)
+    return {"saved": True, "path": str(path)}
+
+
+def _undo_voice_profile(home: Path | None) -> dict[str, Any]:
+    voice_mode = _optional_module("voice_mode")
+    resolved_home = home or config_manager.codex_home()
+    return voice_mode.restore_profile(resolved_home)
+
+
+def _decide_voice_candidate(data: dict[str, Any], home: Path | None) -> dict[str, Any]:
+    action = str(data.get("action") or "").strip().lower()
+    candidate_id = str(data.get("id") or "").strip()
+    if not candidate_id:
+        raise ValueError("缺少候选 ID")
+    voice_mode = _optional_module("voice_mode")
+    resolved_home = home or config_manager.codex_home()
+    if action == "accept":
+        return voice_mode.accept_candidate(candidate_id, home=resolved_home)
+    if action == "reject":
+        return voice_mode.reject_candidate(
+            candidate_id,
+            home=resolved_home,
+            reason=str(data.get("reason") or "在配置中心拒绝"),
+        )
+    raise ValueError("action 必须是 accept 或 reject")
     router = data.get("api_router")
     if isinstance(router, dict) and router.get("port"):
         try:
@@ -780,6 +856,15 @@ def run_configurator(
                     self._send({"result": result, "config": public_config(home, config_mode=config_mode, wizard=wizard)})
                 elif parsed.path == "/api/mcp/register":
                     result = _register_mcp_target(str(data.get("target") or ""), home=home)
+                    self._send({"result": result, "config": public_config(home, config_mode=config_mode, wizard=wizard)})
+                elif parsed.path == "/api/voice/profile":
+                    result = _save_voice_profile(data, home=home)
+                    self._send({"result": result, "config": public_config(home, config_mode=config_mode, wizard=wizard)})
+                elif parsed.path == "/api/voice/profile/undo":
+                    result = _undo_voice_profile(home=home)
+                    self._send({"result": result, "config": public_config(home, config_mode=config_mode, wizard=wizard)})
+                elif parsed.path == "/api/voice/candidate":
+                    result = _decide_voice_candidate(data, home=home)
                     self._send({"result": result, "config": public_config(home, config_mode=config_mode, wizard=wizard)})
                 elif parsed.path == "/api/messages/probe":
                     agent_message_probe = _optional_module("agent_message_probe")

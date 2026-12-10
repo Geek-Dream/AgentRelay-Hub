@@ -4525,10 +4525,22 @@ def voice_settings_request(state, prompt):
         result = module.apply_command(request, home=CODEX_DIR)
         state["voice"] = {"mode": result["mode"]}
         write_state(state, session_id=state.get("session_id"))
+        agent_id = normalize_text(os.environ.get("AGENTRELAY_TARGET")).lower()
+        extra_instruction = ""
+        if request.get("action") == "set" and result["mode"] != "normal":
+            try:
+                extra_instruction = module.instruction(
+                    result["mode"], home=CODEX_DIR, agent_id=agent_id,
+                )
+            except TypeError:
+                extra_instruction = module.instruction(result["mode"])
         message = result["message"] + "\n已读取回保存值；这不是任务批准，也没有自动保存个人画像。"
+        context_body = "[Adaptive Voice]\n" + message
+        if extra_instruction:
+            context_body += "\n\n" + extra_instruction
         emit_hook_context(
             "UserPromptSubmit",
-            "[Adaptive Voice]\n" + message,
+            context_body,
             system_message=result["message"],
         )
         return message
@@ -4567,11 +4579,6 @@ def voice_context(state):
                     hint = module.learn_hint() or ""
             return "\n\n".join(part for part in (base, hint) if part)
 
-        stored = state.get("voice") if isinstance(state.get("voice"), dict) else {}
-        explicit = str(stored.get("mode") or "")
-        if explicit and explicit == module.current_mode(home=CODEX_DIR):
-            # Avoid a disk read for ordinary turns after the first hook notice.
-            return render(explicit)
         mode = module.current_mode(home=CODEX_DIR)
         state["voice"] = {"mode": mode}
         return render(mode)

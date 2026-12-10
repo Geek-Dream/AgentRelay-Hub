@@ -692,6 +692,55 @@ class BrowserReadonlyReuseAndSubagentHintTests(unittest.TestCase):
         self.assertNotIn("resolve-intent", q_reason)
         self.assertIn("没有可点击按钮", q_reason)
 
+    def test_adaptive_voice_integration_preserves_profile_symlink_and_web_api(self):
+        from scripts import agent_targets, new_config_server
+
+        # 1. install_adaptive_voice_to 保留已有画像和共享软链
+        shared = self.home / "shared-default.md"
+        shared.write_text("# 用户明确同意保存的表达画像\n\n## 称呼\n测试伙伴\n", encoding="utf-8")
+        claude_dir = self.home / "claude"
+        av_dir = claude_dir / "skills" / "adaptive-voice"
+        (av_dir / "profiles").mkdir(parents=True)
+        link = av_dir / "profiles" / "default.md"
+        link.symlink_to(shared)
+
+        target_meta = {
+            "id": "claude",
+            "skill_dir": str(claude_dir / "skills" / "agent-relay"),
+            "command_dir": str(claude_dir / "commands"),
+        }
+        source = PROJECT_ROOT / "skills" / "catalog" / "agentrelay" / "adaptive-voice"
+        agent_targets.install_adaptive_voice_to(target_meta, source)
+        self.assertTrue(link.is_symlink(), "安装更新不得破坏已有共享画像软链")
+        self.assertIn("测试伙伴", shared.read_text(encoding="utf-8"))
+
+        # 2. 新版配置页支持输出风格与画像读写/撤销 + 必须明确同意
+        with self.assertRaisesRegex(ValueError, "明确同意"):
+            new_config_server._save_voice_profile({"text": "## 称呼\nA", "consent": False}, self.home)
+        saved = new_config_server._save_voice_profile(
+            {"text": "# 用户明确同意保存的表达画像\n\n## 称呼\n初始称呼", "consent": True},
+            self.home,
+        )
+        self.assertTrue(saved["saved"])
+        new_config_server._save_voice_profile(
+            {"text": "# 用户明确同意保存的表达画像\n\n## 称呼\n修改后称呼", "consent": True},
+            self.home,
+        )
+        undone = new_config_server._undo_voice_profile(self.home)
+        self.assertTrue(undone["restored"])
+        self.assertIn("初始称呼", undone["profile"])
+
+        page = new_config_server._page(self.home)
+        for token in (
+            'id="view-voice"',
+            'id="voice-mode-select"',
+            'id="voice-profile-editor"',
+            'id="voice-profile-consent"',
+            'id="save-voice-profile-button"',
+            'id="undo-voice-profile-button"',
+        ):
+            self.assertIn(token, page)
+
 
 if __name__ == "__main__":
     unittest.main()

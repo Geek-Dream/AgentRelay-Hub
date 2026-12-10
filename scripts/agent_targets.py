@@ -607,6 +607,7 @@ def install_catalog_skill_to(
         source,
         destination,
         extra_files,
+        preserve_paths=("profiles",) if skill_id == "adaptive-voice" else (),
     )
     return destination
 
@@ -655,7 +656,8 @@ def install_adaptive_voice_to(target: dict, source: Path) -> dict[str, int]:
             target_path = staging / path.relative_to(source)
             target_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target_path)
-        if not (destination / "profiles" / "default.md").is_file():
+        default_target = destination / "profiles" / "default.md"
+        if not default_target.exists() and not default_target.is_symlink():
             default_profile = staging / "profiles" / "default.md"
             default_profile.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / "profiles" / "default.md", default_profile)

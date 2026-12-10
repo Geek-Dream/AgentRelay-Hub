@@ -202,8 +202,8 @@ def profile_root(home: Path | None = None) -> Path:
     A standalone user clones the repo, copies it into a skills folder and runs
     it with no AgentRelay present. Resolving through ``CODEX_HOME`` first would
     read another install's profile — a privacy leak, and the skill's own
-    ``profiles/`` would be ignored. The skill directory therefore wins; the
-    host home is only a fallback for callers that pass one explicitly.
+    ``profiles/`` would be ignored. The skill directory therefore wins; an
+    explicit ``ADAPTIVE_VOICE_HOME`` lets multiple hosts share one profile.
     """
     if home is not None:
         expanded = Path(home).expanduser()
@@ -211,6 +211,9 @@ def profile_root(home: Path | None = None) -> Path:
         if (expanded / "profiles").is_dir() or (expanded / "scripts").is_dir():
             return expanded / "profiles"
         return expanded / "skills" / "adaptive-voice" / "profiles"
+    env_home = os.environ.get("ADAPTIVE_VOICE_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "profiles"
     skill_root = Path(__file__).resolve().parent.parent
     if (skill_root / "profiles").is_dir():
         return skill_root / "profiles"
@@ -267,9 +270,13 @@ def instruction(
     if profile:
         return (
             f"[Adaptive Voice · {normalized}]\n"
-            "以下是用户明确同意保存的表达画像，按它表达，不据此推断能力或性格：\n"
+            "必须严格遵守以下用户明确同意保存的表达画像。回复前逐条核对并执行，尤其是表达风格与禁止项：\n"
             f"{profile}\n"
-            "只改变表达，不改变事实、结论、技术判断或安全审批；用户本条消息的明确要求优先。"
+            "强制表达约束：\n"
+            "1. 不废话、不客套寒暄、不铺无关过程，直接切中要点；\n"
+            "2. 不夸张、不吹捧、不编造未验证结论，用词克制精准；\n"
+            "3. 画像中的禁止项属于硬约束，严禁触发；\n"
+            "4. 只约束表达方式，不改变事实、技术判断或安全审批；用户本条消息的明确要求优先。"
         )
     return (
         f"[Adaptive Voice · {normalized}]\n"
@@ -281,24 +288,56 @@ def instruction(
 # ---------------------------------------------------------------------------
 # Profile evolution: agents record signals, the user decides what is saved.
 # ---------------------------------------------------------------------------
-LEARN_HINT = (
-    "[Adaptive Voice · 画像进化]\n"
-    "每轮对话判断一次：本轮是否出现值得长期记住的信号（重复要求、用词语气、"
-    "对你的纠正、任务类型偏好、用户主动给出的身份信息）。\n"
-    "- 有信号就记候选，不要直接改画像："
-    "`voice_mode.py learn note --field 字段 --proposed \"提炼后的一句话\" --evidence \"用户原话\"`\n"
-    "- 同一信号重复出现会累积次数；达到阈值后才向用户提议采纳。\n"
-    "- 只有用户明确同意后，才执行 `voice_mode.py learn accept <id>` 写入画像。\n"
-    "- 不记录密码、密钥、token，不从年龄性别职业推断能力或性格。"
-)
+def _cli_invocation() -> str:
+    """Return an executable command prefix pointing to this voice_mode.py."""
+    script_path = Path(__file__).resolve()
+    python_path = Path(sys.executable).resolve() if sys.executable else Path("python3")
+    return f'"{python_path}" "{script_path}"'
+
+
+def _build_learn_hint() -> str:
+    cli = _cli_invocation()
+    return (
+        "[Adaptive Voice · 画像进化]\n"
+        "本轮若出现重复偏好/明确纠正，仅记候选不改画像："
+        f'{cli} learn note --field 字段 --proposed "简短偏好" --evidence "用户原话"\n'
+        "禁记密码/token/密钥，不臆测性格能力；仅用户明确同意后执行 "
+        f"{cli} learn accept <id>。"
+    )
+
+
+LEARN_HINT = _build_learn_hint()
 
 PROFILE_HEADER = "# 用户明确同意保存的表达画像"
 PROFILE_INTRO = "本画像不用于推断能力、性格或敏感属性；只使用下面明确填写的内容。"
 
 
-def learn_hint() -> str:
-    """Per-turn judging instruction; empty unless adaptive mode is on."""
-    return LEARN_HINT if current_mode() == "adaptive" else ""
+def learn_hint(
+    mode: str = "", home: Path | None = None, *, include_pending: bool = True,
+) -> str:
+    """Compact per-turn judging instruction plus ready-to-confirm candidates."""
+    effective = normalize_mode(mode) if mode else current_mode(home)
+    if effective != "adaptive":
+        return ""
+    parts = [_build_learn_hint()]
+    if include_pending and profile_memory is not None:
+        try:
+            ready = pending_candidates(home)
+        except Exception:
+            ready = []
+        if ready:
+            cli = _cli_invocation()
+            lines = [
+                f"[Adaptive Voice · 待确认画像候选（{len(ready)} 条已达阈值，请简短询问用户是否保存）]"
+            ]
+            for item in ready[:3]:
+                lines.append(
+                    f"- {item.get('id')} | {item.get('field')}：{item.get('proposed')} "
+                    f"（出现 {item.get('occurrences')} 次）"
+                )
+            lines.append(f"用户同意再执行：{cli} learn accept <id>；拒绝执行：{cli} learn reject <id>")
+            parts.append("\n".join(lines))
+    return "\n\n".join(parts)
 
 
 def target_profile_path(home: Path | None = None, agent_id: str = "") -> Path:
@@ -308,10 +347,21 @@ def target_profile_path(home: Path | None = None, agent_id: str = "") -> Path:
     return root / "default.md"
 
 
+def _resolve_write_target(path: Path) -> Path:
+    """Resolve symlinks before atomic replace so shared-profile links survive writes."""
+    if path.is_symlink():
+        try:
+            return path.resolve()
+        except OSError:
+            return path
+    return path
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    target = _resolve_write_target(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent),
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent),
     )
     temporary = Path(temporary_name)
     try:
@@ -319,10 +369,41 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        os.replace(temporary, target)
     finally:
         if temporary.exists():
             temporary.unlink()
+
+
+def _profile_backup_path(path: Path) -> Path:
+    target = _resolve_write_target(path)
+    return target.with_name(f".{target.name}.last-backup")
+
+
+def backup_profile(path: Path) -> Path | None:
+    """Save one-step undo snapshot before modifying an existing profile file."""
+    target = _resolve_write_target(path)
+    if not target.is_file():
+        return None
+    try:
+        content = target.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    backup = _profile_backup_path(target)
+    _atomic_write_text(backup, content)
+    return backup
+
+
+def restore_profile(home: Path | None = None, agent_id: str = "") -> dict[str, Any]:
+    """Restore the most recent one-step profile backup."""
+    path = target_profile_path(home, agent_id)
+    target = _resolve_write_target(path)
+    backup = _profile_backup_path(target)
+    if not backup.is_file():
+        raise ValueError("没有可撤销的上一次画像备份")
+    previous = backup.read_text(encoding="utf-8")
+    _atomic_write_text(target, previous)
+    return {"restored": True, "path": str(target), "profile": previous}
 
 
 def _fresh_profile_text() -> str:
@@ -425,6 +506,7 @@ def accept_candidate(
     updated = upsert_profile_field(existing, str(record["field"]), str(record["proposed"]))
     if dry_run:
         return {"written": False, "path": str(path), "preview": updated, "candidate": record}
+    backup_profile(path)
     _atomic_write_text(path, updated)
     decided = memory.accept(root, candidate_id)
     return {"written": True, "path": str(path), "candidate": decided}
@@ -484,9 +566,15 @@ def parse_command(prompt: object) -> dict[str, str] | None:
     # not an instruction to persist a new default. A pure directive can add
     # examples; a noun phrase describing the deliverable cannot be swallowed.
     content_request = re.search(r"(?:专业术语|大白话|正常输出|个性化)\s*写", text)
+    negated_switch = re.search(
+        r"^\s*(?:不要|别|无需|不用)|"
+        r"(?:不要|别|无需|不用)\s*(?:再)?(?:切换|切到|切成|换|改|设|开启|打开)\s*(?:输出|回复|回答)?(?:模式|风格|方式)?",
+        text,
+        re.I,
+    )
     if (
         content_request
-        or re.search(r"(?:不要|别|无需|不用)\s*(?:请)?", text)
+        or negated_switch
         or re.search(r"(?:写|生成|整理|翻译|创作)\s*(?:一|个|份|篇|段|下|一下|文案|文档)", text)
     ):
         return None
@@ -499,7 +587,11 @@ def parse_command(prompt: object) -> dict[str, str] | None:
         "adaptive": r"(?:个性化|自定义风格|自适应风格|我的风格|adaptive)",
     }
     for mode, choice in choices.items():
-        if re.search(directive + prefix + choice + r"(?:\s*(?:模式|风格|方式))?", text, re.I):
+        found = re.search(directive + prefix + choice + r"(?:\s*(?:模式|风格|方式))?", text, re.I)
+        if found:
+            before = text[:found.start()]
+            if re.search(r"(?:不要|别|无需|不用)\s*$", before):
+                continue
             return {"action": "set", "mode": mode}
     if re.fullmatch(r"专业点(?:\s*[,，]\s*用术语给\s*agent\s*看)?", text, re.I):
         return {"action": "set", "mode": "expert"}
@@ -574,8 +666,10 @@ def main(argv: list[str] | None = None) -> int:
         mode = ""
     if args.action == "learn":
         return _run_learn(args, parser, rest)
+    home = Path(args.home).expanduser() if args.home else None
     if args.action == "pending":
         records = pending_candidates(
+            home,
             min_occurrences=args.min_occurrences,
             min_confidence=args.min_confidence,
         )
@@ -585,7 +679,7 @@ def main(argv: list[str] | None = None) -> int:
         }
         return _print_result(result, args.json)
     request = {"action": args.action, "mode": mode}
-    result = apply_command(request)
+    result = apply_command(request, home=home)
     return _print_result(result, args.json)
 
 
@@ -597,7 +691,7 @@ def _print_result(result: Mapping[str, Any], as_json: bool) -> int:
     return 0
 
 
-LEARN_ACTIONS = ("note", "pending", "accept", "reject", "show", "clear")
+LEARN_ACTIONS = ("note", "pending", "accept", "reject", "show", "clear", "undo")
 
 
 class CandidateError(ValueError):
@@ -678,6 +772,12 @@ def _run_learn(
             result = {
                 "persisted": False, "profile": shown,
                 "message": shown or "当前没有已保存的画像。",
+            }
+        elif sub == "undo":
+            restored = restore_profile(home, agent_id=args.agent_id)
+            result = {
+                "persisted": True, "path": restored["path"],
+                "message": f"[Adaptive Voice] 已撤销上一次画像修改：{restored['path']}",
             }
         else:  # clear
             if not candidate_id:

@@ -184,15 +184,17 @@ class VoiceModeTests(unittest.TestCase):
             )
             voice.assert_not_called()
             self.assertEqual(calls, [])
+            bundled_source = PROJECT_ROOT / "skills" / "catalog" / "agentrelay" / "adaptive-voice"
             install._apply_agent_targets_loop(["codex"], ["adaptive-voice"], catalog)
-            voice.assert_not_called()
-            self.assertEqual(calls, [True])
+            voice.assert_called_once_with(target, bundled_source)
+            self.assertEqual(calls, [])
+            voice.reset_mock()
             install._apply_agent_targets_loop(
                 ["codex"], ["adaptive-voice"], catalog,
                 voice_source=self.home / "explicit-voice",
             )
             voice.assert_called_once_with(target, self.home / "explicit-voice")
-            self.assertEqual(calls, [True])
+            self.assertEqual(calls, [])
 
     def test_bundled_voice_installs_standalone_and_shared_mode(self):
         from scripts import agent_targets, skill_catalog

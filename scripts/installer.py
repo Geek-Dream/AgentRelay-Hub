@@ -735,8 +735,13 @@ def _apply_agent_targets_loop(
                 (), (),
                 skill_name="agent-fusion",
             )
-            if voice_source is not None and "adaptive-voice" in skill_ids:
-                at.install_adaptive_voice_to(meta, voice_source)
+            if "adaptive-voice" in skill_ids:
+                effective_voice_source = (
+                    voice_source
+                    if voice_source is not None
+                    else (PROJECT_ROOT / "skills" / "catalog" / "agentrelay" / "adaptive-voice")
+                )
+                at.install_adaptive_voice_to(meta, effective_voice_source)
             at.install_slash_commands(meta, Path(meta["skill_dir"]))
             shim_path = Path(meta["skill_dir"]) / "scripts" / "agentrelay_hook_shim.py"
             if target_id == "codex":
@@ -777,7 +782,15 @@ def _apply_agent_targets_loop(
                 PROJECT_ROOT,
             )
             for skill_id in skill_ids:
-                if skill_id == "adaptive-voice" and voice_source is not None:
+                if skill_id == "adaptive-voice":
+                    av_dir = Path(meta["skill_dir"]).with_name("adaptive-voice")
+                    av_skill = av_dir / "SKILL.md"
+                    checks.append({
+                        "name": "内置 Skill：adaptive-voice",
+                        "ok": av_skill.is_file() and not av_skill.is_symlink(),
+                        "detail": str(av_dir),
+                        "reason": "" if av_skill.is_file() else "未找到 adaptive-voice/SKILL.md",
+                    })
                     continue
                 if official_error and skill_id in official_set:
                     checks.append({

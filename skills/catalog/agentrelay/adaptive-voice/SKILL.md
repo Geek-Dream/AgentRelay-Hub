@@ -9,16 +9,23 @@ description: "切换 Agent 的输出风格：normal、eli5、expert、adaptive�
 
 ## 独立使用（不需要 AgentRelay）
 
-单独下载整个目录，复制到当前宿主的 skills 目录。不要只复制 `SKILL.md`，否则独立模式和命令文件会缺失。
+单独下载整个目录后，可直接运行内置跨平台安装脚本（支持 macOS / Linux / Windows，自动保护已有画像不被覆盖，并可选挂载独立轻量 Hook）：
+
+```bash
+python3 /path/to/adaptive-voice/install.py --targets codex,claude,antigravity --shared-home ~/.adaptive-voice --verify
+```
+
+也可以手动复制到宿主的 skills 目录（不要只复制 `SKILL.md`），直接调用 CLI：
 
 ```bash
 python /path/to/adaptive-voice/scripts/voice_mode.py show
 python /path/to/adaptive-voice/scripts/voice_mode.py set eli5
 python /path/to/adaptive-voice/scripts/voice_mode.py set expert
 python /path/to/adaptive-voice/scripts/voice_mode.py clear
+python /path/to/adaptive-voice/scripts/voice_mode.py learn undo
 ```
 
-独立模式保存在 `scripts/voice_mode.json`；可通过 `ADAPTIVE_VOICE_HOME` 指定另一个本地配置目录。它不使用 AgentRelay 配置，不需要安装 AgentRelay、Hook 或加密依赖。
+独立模式保存在 `scripts/voice_mode.json`；设置 `ADAPTIVE_VOICE_HOME` 或 `--shared-home` 可让多个宿主共享同一份模式和画像。若同宿主已安装 AgentRelay，独立 Hook 会自动让位避免重复注入。
 
 宿主支持命令文件时，将 `commands/adaptive-voice.md` 安装到对应命令目录：
 
@@ -87,7 +94,7 @@ python /path/to/adaptive-voice/scripts/voice_mode.py learn clear <id>
 | `normal` | 不额外修改风格，保持 Agent 正常回答 |
 | `eli5` | 先结论，再用大白话和生活例子详细解释；术语立即翻译 |
 | `expert` | 术语准确、信息密度高，给出技术细节和证据，不解释基础概念 |
-| `adaptive` | 使用画像明确记录的表达偏好；未记录维度按 normal，不猜测性格或能力 |
+| `adaptive` | 严格按画像明确记录的表达偏好与禁止项回答（不废话、不夸张、表达精准）；未记录维度按 normal，不猜测性格或能力 |
 
 详细示例见 `references/modes.md`。expert 的 Agent 符号协商见 `references/agent-protocol.md`：双方明确确认前不得使用，短码不能代替完整结论，对方不懂就展开全称。
 

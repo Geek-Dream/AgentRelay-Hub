@@ -16,14 +16,26 @@ being duplicated, so repeated signals strengthen one entry.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
 import tempfile
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
 
 CANDIDATES_NAME = ".candidates.jsonl"
 ARCHIVE_NAME = ".candidates-archive.jsonl"
@@ -44,12 +56,89 @@ DEFAULT_MIN_OCCURRENCES = 3
 DEFAULT_MIN_CONFIDENCE = 0.6
 MAX_EVIDENCE_PER_CANDIDATE = 8
 EVIDENCE_MAX_CHARS = 200
+SIMILARITY_MERGE_THRESHOLD = 0.72
 
 FIELD_PATTERN = re.compile(r"^[A-Za-z一-鿿][\w一-鿿 -]{0,31}$")
+SECRET_PATTERNS = (
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})\b"),
+    re.compile(r"\b(?:Bearer\s+[A-Za-z0-9._-]{12,}|AKIA[0-9A-Z]{16})\b", re.I),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(
+        r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?key|password|passwd|cookie|密码|口令|密钥|私钥)"
+        r"\s*[:=：是]\s*\S{3,}",
+        re.I,
+    ),
+)
+SECRET_FIELD_PATTERN = re.compile(r"(?:密码|口令|密钥|私钥|token|secret|password|cookie|apikey)", re.I)
 
 
 class CandidateError(ValueError):
     """A candidate cannot be recorded or decided as requested."""
+
+
+@contextmanager
+def _pool_lock(profile_root: Path):
+    """Cross-platform advisory file lock for .candidates.jsonl mutations."""
+    root = Path(profile_root)
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / ".candidates.lock"
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        locked = False
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                locked = True
+            elif msvcrt is not None:  # pragma: no cover - Windows
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                locked = True
+        except OSError:
+            locked = False
+        try:
+            yield
+        finally:
+            if locked:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    elif msvcrt is not None:  # pragma: no cover - Windows
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+
+
+def _contains_secret(text: str) -> bool:
+    sample = str(text or "")
+    return any(pattern.search(sample) for pattern in SECRET_PATTERNS)
+
+
+def _compact_similarity_text(text: str) -> str:
+    return re.sub(r"[\s,，。！？!?.、;；:：\"'“”‘’()（）【】\[\]-]+", "", str(text or "").casefold())
+
+
+def _is_similar_proposal(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    a = _compact_similarity_text(left)
+    b = _compact_similarity_text(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    if len(shorter) >= 4 and shorter in longer and len(shorter) / len(longer) >= 0.55:
+        return True
+    if len(a) < 2 or len(b) < 2:
+        return False
+    grams_a = {a[i:i + 2] for i in range(len(a) - 1)}
+    grams_b = {b[i:i + 2] for i in range(len(b) - 1)}
+    dice = (2.0 * len(grams_a & grams_b)) / (len(grams_a) + len(grams_b))
+    if dice >= SIMILARITY_MERGE_THRESHOLD:
+        return True
+    if len(shorter) >= 4:
+        return difflib.SequenceMatcher(None, a, b).ratio() >= SIMILARITY_MERGE_THRESHOLD
+    return False
 
 
 def _now() -> str:
@@ -145,10 +234,14 @@ def note(
     value is refused so a guess cannot become a candidate.
     """
     field_text = _normalize_field(field)
+    if SECRET_FIELD_PATTERN.search(field_text):
+        raise CandidateError("禁止记录密码、token、密钥或认证信息相关字段")
     proposed_text = _normalize_proposed(proposed)
     evidence_text = str(evidence or "").strip()
     if not evidence_text:
         raise CandidateError("必须提供用户的真实原话作为证据，不能凭推断记录")
+    if _contains_secret(proposed_text) or _contains_secret(evidence_text):
+        raise CandidateError("检测到疑似密码、token 或密钥，已拒绝记录候选")
     evidence_text = evidence_text[:EVIDENCE_MAX_CHARS]
     kind = str(source or "").strip()
     if kind not in SOURCE_KINDS:
@@ -162,35 +255,43 @@ def note(
 
     root = Path(profile_root)
     pending = candidates_path(root)
-    existing = _find_pending(
-        _read_records(pending), field_text, proposed_text,
-    )
-    if existing is not None:
-        return _strengthen(pending, existing, evidence_text, weight)
+    with _pool_lock(root):
+        existing = _find_pending(
+            _read_records(pending), field_text, proposed_text,
+        )
+        if existing is not None:
+            return _strengthen(pending, existing, evidence_text, weight)
 
-    record = {
-        "id": f"cand_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}",
-        "created_at": _now(),
-        "field": field_text,
-        "proposed": proposed_text,
-        "source": kind,
-        "confidence": round(weight, 2),
-        "occurrences": 1,
-        "evidence": [evidence_text],
-        "reason": str(reason or "").strip()[:200],
-        "status": "pending",
-    }
-    _append_line(pending, record)
-    return record
+        record = {
+            "id": f"cand_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}",
+            "created_at": _now(),
+            "field": field_text,
+            "proposed": proposed_text,
+            "source": kind,
+            "confidence": round(weight, 2),
+            "occurrences": 1,
+            "evidence": [evidence_text],
+            "reason": str(reason or "").strip()[:200],
+            "status": "pending",
+        }
+        _append_line(pending, record)
+        return record
 
 
 def _find_pending(records: Iterable[Mapping[str, Any]], field: str, proposed: str):
+    pending_same_field: list[Mapping[str, Any]] = []
     for record in records:
         if record.get("_damaged"):
             continue
         if record.get("status") != "pending":
             continue
-        if record.get("field") == field and record.get("proposed") == proposed:
+        if record.get("field") != field:
+            continue
+        if record.get("proposed") == proposed:
+            return record
+        pending_same_field.append(record)
+    for record in pending_same_field:
+        if _is_similar_proposal(str(record.get("proposed") or ""), proposed):
             return record
     return None
 
@@ -252,26 +353,27 @@ def _decide(
 ) -> dict[str, Any]:
     root = Path(profile_root)
     path = candidates_path(root)
-    records = _read_records(path)
-    target = None
-    for record in records:
-        if record.get("id") == candidate_id and not record.get("_damaged"):
-            target = record
-            break
-    if target is None:
-        raise CandidateError(f"找不到候选：{candidate_id}")
-    if target.get("status") != "pending":
-        raise CandidateError(f"该候选已处理过（{target.get('status')}）")
+    with _pool_lock(root):
+        records = _read_records(path)
+        target = None
+        for record in records:
+            if record.get("id") == candidate_id and not record.get("_damaged"):
+                target = record
+                break
+        if target is None:
+            raise CandidateError(f"找不到候选：{candidate_id}")
+        if target.get("status") != "pending":
+            raise CandidateError(f"该候选已处理过（{target.get('status')}）")
 
-    target["status"] = status
-    target["decided_at"] = _now()
-    if note:
-        target["reject_reason"] = str(note)[:200]
-    _atomic_write_lines(
-        path, (json.dumps(r, ensure_ascii=False, sort_keys=True) for r in records),
-    )
-    _append_line(archive_path(root), target)
-    return target
+        target["status"] = status
+        target["decided_at"] = _now()
+        if note:
+            target["reject_reason"] = str(note)[:200]
+        _atomic_write_lines(
+            path, (json.dumps(r, ensure_ascii=False, sort_keys=True) for r in records),
+        )
+        _append_line(archive_path(root), target)
+        return target
 
 
 def accept(profile_root: Path, candidate_id: str) -> dict[str, Any]:
