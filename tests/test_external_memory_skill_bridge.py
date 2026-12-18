@@ -67,8 +67,28 @@ class ExternalMemoryBridgeTests(unittest.TestCase):
         self.assertIn("ext-mem-remove-modal", html)
         self.assertIn("保留读取", html)
         self.assertIn("彻底根除", html)
+        self.assertIn("view-memory", html)
+        self.assertIn("ext-mem-iframe", html)
         # 确认 AgentRelay 已不包含旧的内置 memory_web 逻辑
         self.assertNotIn("/api/memory/trash/purge", html)
+
+    def test_embedded_memory_server_starts_serves_and_shuts_down(self) -> None:
+        import urllib.request
+
+        if memory_skill_bridge.find_memory_skill_repo() is None:
+            self.skipTest("local adaptive-voice repo not present")
+        srv, embed_url = memory_skill_bridge.start_embedded_memory_server()
+        self.assertIsNotNone(srv)
+        self.assertIn("?embed=1", embed_url)
+        try:
+            body = urllib.request.urlopen(embed_url, timeout=5).read().decode("utf-8")
+            self.assertIn("Adaptive Memory", body)
+            self.assertIn("gear-btn", body)
+            self.assertIn("setup-modal", body)
+            self.assertIn("neural-svg", body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

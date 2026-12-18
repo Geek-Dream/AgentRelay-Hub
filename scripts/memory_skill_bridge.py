@@ -129,9 +129,10 @@ def launch_external_web(*, no_browser: bool = False, detach: bool = False, home:
     repo = find_memory_skill_repo(home)
     if repo is None:
         return {"ok": False, "error": "未检测到外部 adaptive-voice 仓库"}
+    run_entry = repo / "run"
     cli = repo / "scripts" / "memory_cli.py"
     py = sys.executable or "python3"
-    cmd = [py, str(cli), "web"]
+    cmd = [py, str(run_entry)] if run_entry.is_file() else [py, str(cli), "web"]
     if no_browser:
         cmd.append("--no-browser")
     if detach:
@@ -145,3 +146,33 @@ def launch_external_web(*, no_browser: bool = False, detach: bool = False, home:
         return {"ok": True, "pid": proc.pid, "message": "已拉起独立记忆与人物肖像 Web 工作台"}
     rc = subprocess.call(cmd)
     return {"ok": rc == 0, "returncode": rc}
+
+
+def start_embedded_memory_server(*, home: Path | None = None) -> tuple[Any, str] | tuple[None, str]:
+    """在后台守护线程中启动 adaptive-voice 的本地 Web 服务，供 AgentRelay 配置页无缝内嵌（随宿主关闭自动销毁）。"""
+    import importlib.util
+    import threading
+
+    repo = find_memory_skill_repo(home)
+    if repo is None:
+        return None, ""
+    server_file = repo / "scripts" / "memory_web_server.py"
+    if not server_file.is_file():
+        return None, ""
+
+    repo_str = str(repo)
+    scripts_str = str(repo / "scripts")
+    for p in (scripts_str, repo_str):
+        if p not in sys.path:
+            sys.path.append(p)
+
+    spec = importlib.util.spec_from_file_location("adaptive_voice_embedded_web_server", str(server_file))
+    if spec is None or spec.loader is None:
+        return None, ""
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    srv = mod.create_server(port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{port}/?embed=1"

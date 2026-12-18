@@ -711,6 +711,21 @@ def run_configurator(
     home = Path(home).expanduser() if home is not None else config_manager.codex_home()
     opener = opener or webbrowser.open
     stopped = threading.Event()
+    embedded_mem: dict[str, Any] = {"server": None, "url": ""}
+    embedded_lock = threading.Lock()
+
+    def _ensure_embedded_memory() -> dict[str, Any]:
+        from scripts import memory_skill_bridge
+
+        st = memory_skill_bridge.get_skill_status()
+        if not st.get("available"):
+            return {"available": False, "embed_url": "", "status": st}
+        with embedded_lock:
+            if embedded_mem["server"] is None:
+                srv, murl = memory_skill_bridge.start_embedded_memory_server()
+                embedded_mem["server"] = srv
+                embedded_mem["url"] = murl
+            return {"available": bool(embedded_mem["url"]), "embed_url": embedded_mem["url"], "status": st}
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "AgentRelayConfig/2"
@@ -772,6 +787,8 @@ def run_configurator(
                     from scripts import memory_skill_bridge
 
                     self._send(memory_skill_bridge.get_skill_status())
+                elif parsed.path == "/api/external-memory/embed":
+                    self._send(_ensure_embedded_memory())
                 else:
                     self._send({"error": "未找到"}, 404)
             except Exception as exc:
@@ -945,6 +962,12 @@ def run_configurator(
     except KeyboardInterrupt:
         interrupted = True
     finally:
+        if embedded_mem.get("server") is not None:
+            try:
+                embedded_mem["server"].shutdown()
+                embedded_mem["server"].server_close()
+            except Exception:
+                pass
         server.server_close()
     if not interrupted:
         print("配置页已关闭，已保存的配置不受影响。")
