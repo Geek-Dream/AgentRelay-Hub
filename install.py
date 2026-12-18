@@ -16,8 +16,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
-def _choose_mode(has_config: bool, input_fn=None) -> str | None:
-    """Ask whether to initialize or modify an existing configuration."""
+def _choose_mode(has_config: bool, input_fn=None, *, has_memory_skill: bool = False) -> str | None:
+    """Ask whether to initialize, modify existing configuration, or open external memory skill config."""
     input_fn = input if input_fn is None else input_fn
     print("\n请选择要执行的操作：")
     print("  1. 初始化：安装/更新文件，然后打开配置页")
@@ -25,9 +25,12 @@ def _choose_mode(has_config: bool, input_fn=None) -> str | None:
         print("  2. 修改配置：跳过安装，直接打开现有配置页")
     else:
         print("  2. 修改配置（当前没有现有配置，不可用）")
+    if has_memory_skill:
+        print("  3. 记忆系统配置：打开外装 adaptive-voice 人物肖像与全局记忆独立配置页")
+    prompt_tip = "输入 1、2 或 3：" if has_memory_skill else "输入 1 或 2："
     while True:
         try:
-            choice = str(input_fn("输入 1 或 2：")).strip()
+            choice = str(input_fn(prompt_tip)).strip()
         except EOFError:
             return None
         if choice == "1":
@@ -37,7 +40,9 @@ def _choose_mode(has_config: bool, input_fn=None) -> str | None:
                 return "modify"
             print("[提示] 尚无现有配置，请先选择 1 初始化。")
             continue
-        print("[提示] 请输入 1 或 2。")
+        if choice == "3" and has_memory_skill:
+            return "memory_config"
+        print("[提示] " + ("请输入 1、2 或 3。" if has_memory_skill else "请输入 1 或 2。"))
 
 
 def _confirm(input_fn=None) -> bool:
@@ -157,6 +162,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skips-install", action="store_true", help="跳过文件安装，仅打开新配置页")
     parser.add_argument("--init", action="store_true", help="跳过交互菜单，直接执行初始化")
     parser.add_argument("--modify", action="store_true", help="跳过交互菜单，直接修改现有配置")
+    parser.add_argument("--with-memory-skill", action="store_true", help="初始化时同时安装外装 adaptive-voice 记忆系统")
+    parser.add_argument("--memory-config", action="store_true", help="直接打开已安装的外装记忆系统独立配置页（选项 3）")
     parser.add_argument("--yes", action="store_true", help="跳过交互菜单的 y/Y 确认")
     parser.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     parser.add_argument(
@@ -187,12 +194,17 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     install.configure_utf8_output()
     try:
-        from scripts import config_manager
+        from scripts import config_manager, memory_skill_bridge
 
         config_path = config_manager.config_path(install.CODEX_HOME)
         has_config = config_path.is_file()
         config_mode = "existing" if has_config else "first_run"
-        if args.init:
+        mem_status = memory_skill_bridge.get_skill_status()
+        has_memory_skill = bool(mem_status.get("installed"))
+
+        if args.memory_config:
+            choice = "memory_config"
+        elif args.init:
             choice = "init"
         elif args.modify:
             choice = "modify"
@@ -201,7 +213,9 @@ def main(argv: list[str] | None = None) -> int:
         elif sys.stdin.isatty() and not args.targets:
             print(f"配置路径：{config_path}")
             print("状态：" + ("检测到现有配置" if has_config else "尚无现有配置"))
-            choice = _choose_mode(has_config)
+            if has_memory_skill:
+                print(f"外装记忆系统：已安装（{mem_status.get('storage_dir')}）")
+            choice = _choose_mode(has_config, has_memory_skill=has_memory_skill)
             if choice is None:
                 print("已取消，未做任何修改。")
                 return 0
@@ -210,6 +224,16 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
         else:
             choice = "init"
+
+        if choice == "memory_config":
+            if not has_memory_skill:
+                print("[提示] 尚未安装外装 adaptive-voice 记忆系统，请先通过初始化安装或在配置页启用。", file=sys.stderr)
+                return 1
+            res = memory_skill_bridge.launch_external_web(no_browser=args.no_browser, detach=False)
+            if not res.get("ok"):
+                print(f"[错误] 无法打开外装记忆系统配置页：{res.get('error')}", file=sys.stderr)
+                return 1
+            return 0
         if choice == "modify" and not has_config:
             print(
                 f"[错误] 没有可修改的现有配置：{config_path}\n"
@@ -275,6 +299,21 @@ def main(argv: list[str] | None = None) -> int:
             config["install_targets"] = effective_targets
             config["install_skills"] = skills
             save_config(config, install.CODEX_HOME)
+
+            # 可选安装外装 adaptive-voice 独立记忆系统（装完后以后启动将自动出现选项 3）
+            want_memory = bool(args.with_memory_skill)
+            if not want_memory and not has_memory_skill and mem_status.get("available") and sys.stdin.isatty() and not args.yes:
+                try:
+                    ans = input("\n是否可选安装外装记忆系统（adaptive-voice 肖像与神经网记忆）？输入 y 安装，回车跳过：").strip().lower()
+                    want_memory = ans in {"y", "yes"}
+                except (EOFError, StopIteration):
+                    want_memory = False
+            if want_memory:
+                m_res = memory_skill_bridge.install_external_skill(effective_targets)
+                if m_res.get("ok"):
+                    print(f"[外装记忆系统] 已安装完成（存储目录：{m_res.get('storage_dir')}），下次启动将提供选项 3 独立配置入口。")
+                else:
+                    print(f"[外装记忆系统] 安装跳过：{m_res.get('error')}", file=sys.stderr)
         _repair_hook_registrations(install)
         if args.install_daemon or args.register_daemon:
             os.environ["AGENTRELAY_INSTALL_DAEMON"] = "1"

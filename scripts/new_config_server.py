@@ -768,6 +768,10 @@ def run_configurator(
                     self._send(agent_message_probe.probe_status(MessageBus(), ids))
                 elif parsed.path == "/api/environment":
                     self._send({"checks": self._environment_checks()})
+                elif parsed.path == "/api/external-memory/status":
+                    from scripts import memory_skill_bridge
+
+                    self._send(memory_skill_bridge.get_skill_status())
                 else:
                     self._send({"error": "未找到"}, 404)
             except Exception as exc:
@@ -846,6 +850,26 @@ def run_configurator(
                     ]
                     config_manager.save_config(config, home)
                     self._send({"config": public_config(home, config_mode=config_mode)})
+                elif parsed.path == "/api/external-memory/action":
+                    from scripts import memory_skill_bridge
+
+                    action = str(data.get("action") or "").strip()
+                    if action == "install":
+                        targets = data.get("targets") if isinstance(data.get("targets"), list) else ["claude", "codex"]
+                        res = memory_skill_bridge.install_external_skill(targets)
+                    elif action == "open_web":
+                        res = memory_skill_bridge.launch_external_web(detach=True)
+                    elif action == "pause_write":
+                        res = memory_skill_bridge.disable_external_write()
+                    elif action == "remove":
+                        res = memory_skill_bridge.remove_external_skill(
+                            keep_read=bool(data.get("keep_read", True)),
+                            purge_all=bool(data.get("purge_all", False)),
+                        )
+                    else:
+                        raise ValueError(f"不支持的外装记忆操作：{action}")
+                    res["status"] = memory_skill_bridge.get_skill_status()
+                    self._send(res)
                 elif parsed.path == "/api/agents/connect":
                     config = config_manager.load_config(home)
                     result = _connect_agent(config, str(data.get("id") or ""), home=home)
